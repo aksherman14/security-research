@@ -1,0 +1,16 @@
+# Never commit raw, unredacted evidence or secrets (safety invariant #13).
+jobs/*/evidence/raw/
+*.env
+*.pem
+*.key
+credentials*.json
+
+# Keep the audit trail (job_state.json, redacted evidence, summaries) tracked.
+!jobs/**/evidence/redacted/
+!jobs/.gitkeep
+
+# Standard noise
+__pycache__/
+*.pyc
+.DS_Store
+node_modules/
