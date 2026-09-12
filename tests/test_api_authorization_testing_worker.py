@@ -1017,6 +1017,26 @@ def run() -> int:
     check("19c. http_method check happens before SCOPE (INPUT precedence)",
           result_reason == "INPUT")
 
+    # 19d/19e. Skill #9 remains restricted to its existing supported methods
+    # even though the shared contracts.md enum was widened (HEAD/OPTIONS
+    # added for discovery-type workers) -- this worker never adopts values
+    # outside its own documented set (GET|POST|PUT|PATCH|DELETE).
+    wi = _base_worker_input(http_method="HEAD")
+    transport = MockTransport({}, max_requests=0)
+    result = run_worker(wi, transport)
+    check("19d. HEAD (valid in the wider canonical contract, not in Skill #9's "
+          "own supported set) -> BLOCKED/INPUT, zero requests",
+          result["status"] == "BLOCKED" and result["block_reason"] == "INPUT"
+          and len(transport.calls) == 0)
+
+    wi = _base_worker_input(http_method="OPTIONS")
+    transport = MockTransport({}, max_requests=0)
+    result = run_worker(wi, transport)
+    check("19e. OPTIONS (valid in the wider canonical contract, not in Skill #9's "
+          "own supported set) -> BLOCKED/INPUT, zero requests",
+          result["status"] == "BLOCKED" and result["block_reason"] == "INPUT"
+          and len(transport.calls) == 0)
+
     # 20. Planned GET cannot become DELETE, even with adversarial objective prose
     wi = _base_worker_input(
         http_method="GET",

@@ -72,6 +72,72 @@ state-changing test proceeds past this point, get explicit user confirmation
 of what will be tested, against which specific `ALLOW` asset, under which
 rule.
 
+### Endpoint Discovery (OBSERVE) — between Phase 3 and Phase 4 → `endpoint-discovery`
+Not a numbered phase of its own (Phases 4–10 keep their existing numbers
+unchanged); this step runs here, after scope is enforced and before
+planning, whenever endpoint discovery evidence is already available and
+useful (program-supplied docs, prior recon, already-captured traffic, etc.
+— see `endpoint-discovery/SKILL.md`). Delegate it the same way as any other
+phase, with `WorkerInput.http_method = ""` (this is how the worker knows
+it's OBSERVE, not a live request) and `target` naming the `ALLOW`-scoped
+asset in question. Three things matter here:
+
+- **OBSERVE performs no network action of any kind** — it only mines
+  evidence already on file for this job.
+- **Only `ALLOW`-scoped material may become authorized endpoint
+  inventory.** A reference to an unknown or out-of-scope host/path found in
+  otherwise-authorized evidence becomes an `ExcludedReference` (worker-
+  local, not a `job_state.json` field), never an endpoint record — and
+  never causes Scope Guard to be bypassed, re-run implicitly, or overridden.
+  If that reference looks worth pursuing, it goes back through Scope Guard
+  on its own merits like any other newly discovered asset (invariant #4).
+- **Discovery output can inform planning, but never grants permission.**
+  Pass its endpoint inventory to Attack-Surface Planner in Phase 4 as
+  additional signal about the attack surface — Attack-Surface Planner still
+  independently identifies and rule-tags every candidate exactly as it
+  already does; nothing here shortcuts `rule_permission_status` or the
+  Phase 7 gate. There is no path from "Endpoint Discovery observed this" to
+  "this test may run" that skips Planner → Scope Guard → Program Rules →
+  Phase 7 gating.
+
+**Endpoint Discovery (REQUEST) — a single narrowly-scoped active discovery
+action** (e.g. one `OPTIONS` probe, fetching one explicitly authorized
+OpenAPI document) is not a Phase 8 vulnerability test and is not routed via
+the `vulnerability_class` table in `contracts.md` — there's exactly one
+Endpoint Discovery worker, so there's no ambiguity to disambiguate, and
+inventing a `vulnerability_class` value for "discovery" would misuse a
+field that means something else. Instead, whenever such an action is
+genuinely wanted (never an open-ended "discover everything"), gate it
+yourself with the same rigor as a Phase 8 test: construct a candidate using
+the same `planned_tests` fields (`vulnerability_class: ""` — this candidate
+isn't testing a vulnerability category), run it through the identical
+Phase 7 gate below, and delegate directly to `endpoint-discovery` once
+(and only once) it reaches `PLANNED`. Its `WorkerResult` merges back exactly
+like any other worker's (per `contracts.md`'s status/block_reason mapping);
+it never produces a `candidate_finding` — if it did, that would itself be a
+defect in the worker, not something to accept.
+
+**One authorization, one request (Endpoint Discovery v1).** A single
+`planned_tests` candidate/`WorkerInput`/checkpoint for an Endpoint Discovery
+REQUEST authorizes **exactly one** network request. Once `endpoint-discovery`
+returns a `WorkerResult` for that `test_id`, that authorization is spent —
+its `human_checkpoint.satisfied` confirmation covered that one request only,
+never a follow-up, no matter how small, how related, or how harmless the
+next one looks (same endpoint, same host, same method — none of that
+matters). Getting another discovery request means constructing a **brand
+new** candidate with its **own** `test_id`, running it through Phase 7 from
+scratch, and (if intrusive enough to need one) getting its own fresh
+checkpoint confirmation — exactly the same requirement any other new
+candidate already has, not a special case invented for discovery. This is
+a deliberately conservative v1 rule with no batch/counter mechanism and no
+numeric threshold: it relies on nothing beyond the fact that each
+`test_id`/`WorkerInput`/delegation is already single-use in this
+architecture (a worker is invoked once per `test_id` and returns once). If
+a future engagement genuinely needs an explicitly authorized, bounded batch
+of discovery requests instead of one-at-a-time, that is a separate
+mechanism to design later — not something to informally allow here by
+treating one checkpoint as covering more than the one request it named.
+
 ### Phase 4 — Attack-Surface Planning → `attack-surface-planner`
 Delegate only `ALLOW`-scoped assets plus the confirmed program rules. It
 returns the full `planned_tests` matrix (per `contracts.md`), every entry
@@ -79,7 +145,8 @@ tagged `execution_status: CANDIDATE` with a `rule_permission_status`
 (`PERMITTED` / `PROHIBITED` / `NOT_ESTABLISHED`). It identifies candidates
 from attack surface and technology alone — it does not and cannot authorize
 them. Merge into `job_state.json` as-is; do not promote anything to
-`PLANNED` here.
+`PLANNED` here. When Endpoint Discovery OBSERVE output exists for an asset,
+include it as supplementary context in this delegation's input.
 
 ### Phase 5 — Technology Profiling → `technology-profiler`
 Delegate the `ALLOW`-scoped assets. It returns observed technologies, not

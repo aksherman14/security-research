@@ -159,13 +159,23 @@ the test becomes `BLOCKED_RULES`, never `PLANNED`. Master Orchestrator is
 the only skill that performs this gate (see safety-invariants.md).
 
 `http_method` is `""` (not tied to one specific HTTP request) or exactly one
-of `GET|POST|PUT|PATCH|DELETE` — the single method this candidate would use,
-if it's a specific request-level test. Attack-Surface Planner sets it when
-it creates the candidate; it is never widened, narrowed, or guessed later by
-Master Orchestrator or by a Phase 8 worker. A worker whose test procedure
-sends a specific HTTP request must treat a missing/empty/unrecognized
-`http_method` on the `WorkerInput` it receives (below) as ineligible to
-execute — never infer the method from `objective` or `target` prose.
+of `GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE` — the single method this
+candidate would use, if it's a specific request-level test. Attack-Surface
+Planner sets it when it creates the candidate; it is never widened,
+narrowed, or guessed later by Master Orchestrator or by a Phase 8 worker. A
+worker whose test procedure sends a specific HTTP request must treat a
+missing/empty/unrecognized `http_method` on the `WorkerInput` it receives
+(below) as ineligible to execute — never infer the method from `objective`
+or `target` prose.
+
+`HEAD` and `OPTIONS` were added to this enum specifically for discovery-type
+workers (e.g. `endpoint-discovery`'s REQUEST mode), which are read-only by
+design and never send a state-changing method. A given worker's own
+`SKILL.md` states which subset of this enum it actually supports —
+`api-authorization-testing`, for instance, continues to support only
+`GET|POST|PUT|PATCH|DELETE` per its own document; this enum is the outer
+bound the contract allows, not a claim that every worker supports every
+value in it.
 
 ## Canonical `vulnerability_class` values and Phase 8 routing
 
@@ -211,6 +221,17 @@ exact `vulnerability_class` string in this table:
   route it to a worker that seems "close enough" by name — report it
   plainly (e.g. `BLOCKED_INFORMATION` with a note naming the unmatched
   `vulnerability_class`) rather than silently dropping or misrouting it.
+
+This table exists to disambiguate among *multiple candidate Phase 8
+vulnerability-testing workers* for a given `vulnerability_class` — it is
+not a general worker registry. A uniquely-named, single-purpose worker that
+isn't testing a vulnerability category at all (e.g. Program Rules Parser,
+Scope Guard, Technology Profiler, Coverage Tracker, or a discovery/inventory
+worker like `endpoint-discovery`) is invoked by Master Orchestrator directly
+by name, the same way those existing phase workers already are, and never
+needs a row here. Never invent a `vulnerability_class` value to represent a
+non-vulnerability action (e.g. "discovery") just to force such a worker
+into this table.
 
 ## WorkerInput
 

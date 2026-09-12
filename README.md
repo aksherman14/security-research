@@ -31,6 +31,7 @@ Master Orchestrator (controller, owns job_state.json)
         │
         ├── Program Rules Parser    (Phase 2 — parse program → ProgramContext)
         ├── Scope Guard             (Phase 3 — ALLOW / DENY / UNCERTAIN, final)
+        ├── Endpoint Discovery      (between Phase 3 and 4 — OBSERVE inventory; REQUEST is one narrowly-gated action, invoked directly, not a Phase 8 vulnerability worker)
         ├── Attack-Surface Planner  (Phase 4 — build planned_tests matrix)
         ├── Technology Profiler     (Phase 5 — observed tech, not assumptions)
         ├── Test Environment Builder(Phase 6 — controlled accounts/objects)
@@ -99,7 +100,7 @@ git-tracked for audit purposes — except raw, unredacted evidence, which
 ## Repo layout
 
 ```
-.claude/skills/            — the 8 skills described above
+.claude/skills/            — the 9 skills described above
 references/contracts.md    — ProgramContext / JobState / WorkerInput / WorkerResult schemas
 references/safety-invariants.md — canonical safety rules, read by every skill
 workers/README.md          — how to add a new Phase 8 test-type worker
