@@ -115,7 +115,11 @@ Phase 7 gate below, and delegate directly to `endpoint-discovery` once
 (and only once) it reaches `PLANNED`. Its `WorkerResult` merges back exactly
 like any other worker's (per `contracts.md`'s status/block_reason mapping);
 it never produces a `candidate_finding` — if it did, that would itself be a
-defect in the worker, not something to accept.
+defect in the worker, not something to accept. Like any other live request,
+it passes through the same pre-dispatch gate (`safe-harbor-authorization-
+verifier` then `rate-limit-cadence-governor`) documented under Phase 8
+below before dispatch — that logic lives once, at Master, not duplicated
+inside `endpoint-discovery` itself.
 
 **One authorization, one request (Endpoint Discovery v1).** A single
 `planned_tests` candidate/`WorkerInput`/checkpoint for an Endpoint Discovery
@@ -209,7 +213,49 @@ test:
   misrouting it.
 - Re-verify `scope_status == ALLOW` and `rule_permission_status ==
   PERMITTED` immediately before running it — don't rely on a check from
-  several phases ago.
+  several phases ago. If there's genuine reason to doubt the verdict still
+  holds (time has passed, the asset's classification could plausibly have
+  changed), re-invoke Scope Guard fresh for this asset rather than trusting
+  a stale value — this is the "fresh Scope Guard validation" pre-dispatch
+  step; it can only re-confirm or newly `DENY`, never expand what an
+  earlier `ALLOW` already covered (invariant #1).
+- **Pre-dispatch gate (`safe-harbor-authorization-verifier` then
+  `rate-limit-cadence-governor`).** Immediately before any live request —
+  a Phase 8 test or an Endpoint Discovery REQUEST alike — delegate this
+  exact candidate's `WorkerInput` to `safe-harbor-authorization-verifier`
+  first, then to `rate-limit-cadence-governor`, in that order. This is one
+  Master-controlled gate reused for every live-request delegation; do not
+  duplicate its logic inside `api-authorization-testing` or
+  `endpoint-discovery` themselves.
+  - Read the verdict from `safe-harbor-authorization-verifier`'s
+    `WorkerResult.observations[0].authorization_verdict`. `AMBIGUOUS` or
+    `NOT_AUTHORIZED` → zero dispatch for this candidate; surface the
+    `rationale` to the user rather than proceeding or silently retrying
+    with different wording. Only `AUTHORIZED` continues to the next step —
+    and `AUTHORIZED` by itself still does not make the candidate
+    executable; it only means this narrowing check found no reason to
+    block what the earlier gates already established.
+  - Read the decision from `rate-limit-cadence-governor`'s
+    `WorkerResult.observations[0].cadence_decision`. `STOP` or `REVIEW` →
+    zero new dispatch for this candidate until a human reviews it or a
+    later, independently valid cadence check clears it — never proceed on
+    the strength of a stale `CONTINUE` from a previous request. `CONTINUE`
+    by itself, like `AUTHORIZED` above, is necessary but never sufficient
+    on its own — it only clears the pacing/anomaly question, not
+    authorization.
+  - Neither of these two workers' outputs replaces anything above or below
+    them in this list — all existing `WorkerInput` eligibility (scope,
+    rule permission, `execution_status`, checkpoint) still applies exactly
+    as documented, unchanged.
+- **A redirect target, newly observed host, or newly observed endpoint
+  encountered while executing a live request is never dispatched to as a
+  continuation of the current candidate** — it is a newly discovered asset
+  (invariant #4) and, separately, a request this specific `WorkerInput`
+  never authorized. It goes back through Scope Guard, Attack-Surface
+  Planner, and this same pre-dispatch gate as its own new candidate before
+  anything is sent to it; it never inherits the original candidate's
+  `scope_verdict`, `rule_permission_status`, authorization verdict, or
+  checkpoint.
 - Confirm the human checkpoint has been satisfied for this specific test if
   it's intrusive or state-changing.
 - When writing this test's `WorkerInput`, set `execution_status: "PLANNED"`

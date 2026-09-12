@@ -37,6 +37,8 @@ Master Orchestrator (controller, owns job_state.json)
         ├── Test Environment Builder(Phase 6 — controlled accounts/objects)
         │        [Phase 7 — test selection: Master Orchestrator itself]
         ├── (test-type workers)     (Phase 8 — see workers/README.md)
+        ├── Safe Harbor & Auth Verifier (pre-dispatch gate, every live request — narrows permission only)
+        ├── Rate-Limit / Cadence Governor (pre-dispatch gate, every live request — pacing/anomaly halt only)
         ├── Ineligible Finding Filter (Phase 9 — ELIGIBLE/LIKELY/INELIGIBLE/NEEDS_REVIEW)
         └── Coverage Tracker        (Phase 10 — coverage %, explicit gaps)
 ```
@@ -100,7 +102,7 @@ git-tracked for audit purposes — except raw, unredacted evidence, which
 ## Repo layout
 
 ```
-.claude/skills/            — the 9 skills described above
+.claude/skills/            — the 11 skills described above
 references/contracts.md    — ProgramContext / JobState / WorkerInput / WorkerResult schemas
 references/safety-invariants.md — canonical safety rules, read by every skill
 workers/README.md          — how to add a new Phase 8 test-type worker
