@@ -80,12 +80,28 @@ otherwise.
     Master Orchestrator must surface every planned-but-not-executed test
     explicitly (`SKIPPED_*`, `BLOCKED_*`, `NOT_RUN`) rather than omitting it
     from the final summary.
+16. **Absence of a prohibition is not permission.** A test may become
+    `PLANNED` only when Program Rules Parser has established an explicit,
+    affirmative match to a permitted-testing rule (or the program has made
+    an explicit affirmative default statement, e.g. "all testing not listed
+    below as prohibited is permitted" — itself a stated rule, not an
+    inference) **and** Scope Guard has returned `ALLOW`. A testing category
+    the program simply never addresses is `NOT_ESTABLISHED`, not permitted.
+    Attack-Surface Planner identifies `CANDIDATE` tests from attack
+    surface/technology alone; only Master Orchestrator gates a candidate to
+    `PLANNED` or to `BLOCKED_RULES` (permission not established) or
+    `SKIPPED_RULE` (explicitly prohibited). Master Orchestrator must never
+    delegate a `CANDIDATE` or `BLOCKED_RULES` test to a Phase 8 testing
+    worker — only `PLANNED` tests are eligible for active testing.
 
 ## Roles this implies
 
 - **Master Orchestrator**: the only skill that writes `job_state.json`, the
   only skill that can flip `verified_by_user`, the only skill that enforces
-  the human checkpoint, and the only skill permitted to sequence phases.
+  the human checkpoint, the only skill permitted to sequence phases, and the
+  only skill that gates a test from `CANDIDATE` to `PLANNED`,
+  `BLOCKED_RULES`, or `SKIPPED_RULE` (invariant #16). It must never delegate
+  a `CANDIDATE` or `BLOCKED_RULES` test to a Phase 8 testing worker.
 - **Every worker skill** (Program Rules Parser, Scope Guard,
   Attack-Surface Planner, Technology Profiler, Ineligible Finding Filter,
   Test Environment Builder, Coverage Tracker, and any future test-type

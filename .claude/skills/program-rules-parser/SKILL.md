@@ -43,7 +43,17 @@ allows:
 - **scope**: in-scope and out-of-scope assets, asset types, wildcard rules —
   exactly as stated, not expanded or inferred beyond the literal text
 - **rules**: permitted/prohibited testing, rate limits, automation rules,
-  account rules, data handling rules, testing hours, special conditions
+  account rules, data handling rules, testing hours, special conditions.
+  **`permitted_testing` gets only categories the program affirmatively
+  states are allowed — never a category merely because it's absent from
+  `prohibited_testing`** (invariant #16: absence of a prohibition is not
+  permission). If a testing category is not addressed either way, leave it
+  out of both lists and record it in `metadata.notes` as unaddressed (e.g.
+  "program is silent on GraphQL introspection testing"). The one exception
+  is a program that states its own affirmative default in plain language
+  ("all testing not listed below as prohibited is permitted") — that
+  sentence is itself an explicit permitted-testing rule, so record it as
+  such with its own `rule_reference`, distinct from silence.
 - **eligibility**: eligible/ineligible vulnerability classes, duplicate
   policy, severity requirements
 - **environment**: any test accounts/orgs/resources the program itself

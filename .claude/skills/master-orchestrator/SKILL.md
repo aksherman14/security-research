@@ -74,8 +74,12 @@ rule.
 
 ### Phase 4 — Attack-Surface Planning → `attack-surface-planner`
 Delegate only `ALLOW`-scoped assets plus the confirmed program rules. It
-returns the full `planned_tests` matrix (per `contracts.md`), each entry
-carrying a `rule_reference`. Merge into `job_state.json`.
+returns the full `planned_tests` matrix (per `contracts.md`), every entry
+tagged `execution_status: CANDIDATE` with a `rule_permission_status`
+(`PERMITTED` / `PROHIBITED` / `NOT_ESTABLISHED`). It identifies candidates
+from attack surface and technology alone — it does not and cannot authorize
+them. Merge into `job_state.json` as-is; do not promote anything to
+`PLANNED` here.
 
 ### Phase 5 — Technology Profiling → `technology-profiler`
 Delegate the `ALLOW`-scoped assets. It returns observed technologies, not
@@ -88,27 +92,46 @@ controlled test data exists and what's missing. Prefer researcher-owned test
 data over real user data (invariant #12); block rather than substitute.
 
 ### Phase 7 — Test Selection
-You do this step yourself (no dedicated worker) by checking, for every
-planned test, all of:
-1. `scope_status == ALLOW`
-2. test type `PERMITTED` by program rules
-3. required environment exists
-4. applicable to detected technology
-5. doesn't violate a prohibited-testing rule
-6. rate/automation restrictions can be respected
-7. has a defined stopping condition
+You do this step yourself (no dedicated worker), and you are the **only**
+skill that gates a `CANDIDATE` test to `PLANNED` (invariant #16). For every
+candidate:
 
-Otherwise mark it `SKIPPED_RULE`, `SKIPPED_SCOPE`, `SKIPPED_NOT_APPLICABLE`,
-`BLOCKED_SETUP`, or `BLOCKED_INFORMATION`. Never drop a planned test
-silently.
+1. **Scope gate**: `scope_status == ALLOW`. If not, → `SKIPPED_SCOPE`
+   (`DENY`) — `UNCERTAIN` stays `SKIPPED_SCOPE` too until the user resolves
+   it (invariant #3).
+2. **Rule gate**: `rule_permission_status == PERMITTED` — an explicit,
+   affirmative match Program Rules Parser found, never inferred from
+   silence. Three outcomes:
+   - `PERMITTED` → continue to the remaining checks.
+   - `PROHIBITED` → `SKIPPED_RULE`.
+   - `NOT_ESTABLISHED` → `BLOCKED_RULES`. **This is not `PLANNED`, even
+     temporarily, and it is not the same as `SKIPPED_RULE`** — it means the
+     program never addressed this category, not that it forbade it. Surface
+     it to the user as something they may want to seek explicit
+     clarification on from the program, rather than silently dropping it.
+3. Only if both gates pass, continue checking: required environment exists,
+   applicable to detected technology, rate/automation restrictions can be
+   respected, has a defined stopping condition. If any of these fail →
+   `SKIPPED_NOT_APPLICABLE`, `BLOCKED_SETUP`, or `BLOCKED_INFORMATION` as
+   appropriate.
+4. Only a candidate that clears every check becomes `execution_status:
+   PLANNED`.
+
+Never drop a candidate silently — every one ends this phase with an
+explicit status. **A `CANDIDATE` or `BLOCKED_RULES` test must never be
+delegated to a Phase 8 worker; only `PLANNED` tests are eligible.**
 
 ### Phase 8 — Testing → test-type worker skills
 This is where future worker skills plug in (API auth, GraphQL, OAuth,
 IDOR/BOLA, business logic, WebSocket, rate-limit, file-upload, cloud-config,
-etc. — see `workers/README.md` for how to add one). For each selected test:
+etc. — see `workers/README.md` for how to add one). **Only tests with
+`execution_status == PLANNED` are eligible for delegation here — never a
+`CANDIDATE` or `BLOCKED_RULES` test** (invariant #16). For each selected
+test:
 
-- Re-verify `scope_status == ALLOW` and rule status `PERMITTED` immediately
-  before running it — don't rely on a check from several phases ago.
+- Re-verify `scope_status == ALLOW` and `rule_permission_status ==
+  PERMITTED` immediately before running it — don't rely on a check from
+  several phases ago.
 - Confirm the human checkpoint has been satisfied for this specific test if
   it's intrusive or state-changing.
 - Delegate via the same `WorkerInput` → worker skill → `WorkerResult`
@@ -143,10 +166,11 @@ unblock it, e.g.:
 
 A job is `COMPLETE` only when: rules were parsed and confirmed by the user,
 scope was validated, the attack surface was planned, applicable technologies
-were profiled, the required controlled environment exists, every
-permitted/applicable planned test has a final status, findings were
-classified for eligibility, coverage has no unexplained gaps, and evidence
-is organized and redacted.
+were profiled, the required controlled environment exists, every candidate
+test has a final status — including `BLOCKED_RULES` and `SKIPPED_RULE`
+ones, not just `PLANNED` tests that ran — findings were classified for
+eligibility, coverage has no unexplained gaps, and evidence is organized and
+redacted.
 
 Final summary format:
 

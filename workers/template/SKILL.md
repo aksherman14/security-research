@@ -14,9 +14,13 @@ Read `references/safety-invariants.md` and `references/contracts.md` before
 proceeding. In particular:
 
 - You may only test the specific `target` your `WorkerInput` names, and only
-  after confirming `scope_verdict == "ALLOW"` in that input. If it isn't
-  `ALLOW`, stop and report `status: "BLOCKED"` — do not test anyway and do
-  not ask Scope Guard yourself; that's Master Orchestrator's job.
+  after confirming **both** `scope_verdict == "ALLOW"` **and**
+  `rule_permission_status == "PERMITTED"` in that input. If either isn't
+  affirmative, stop and report `status: "BLOCKED"` — do not test anyway,
+  and do not re-derive scope or permission yourself; that's Master
+  Orchestrator's job, done before it ever delegated to you (invariant #16).
+  A delegation happening at all does not by itself imply authorization —
+  check the fields.
 - You never expand scope, never decide the human checkpoint has been
   satisfied (that's Master Orchestrator's call before it delegates to you),
   and never continue past the minimum proof necessary to demonstrate a

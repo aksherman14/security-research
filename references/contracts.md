@@ -88,6 +88,13 @@ by the Master Orchestrator, after the user explicitly confirms the parsed
 authorization/scope is accurate (see safety-invariants.md, "untrusted
 program content"). No worker skill sets this field.
 
+`rules.permitted_testing` and `rules.prohibited_testing` each hold only
+what the program **affirmatively states**. A testing category absent from
+both lists is neither permitted nor prohibited — it is *unaddressed*, and
+belongs in `metadata.notes` as such, never folded into `permitted_testing`
+by inference. See safety-invariants.md invariant #16: absence of a
+prohibition is not permission.
+
 ## JobState
 
 Owned exclusively by Master Orchestrator; lives at `jobs/<job_id>/job_state.json`.
@@ -112,8 +119,9 @@ Owned exclusively by Master Orchestrator; lives at `jobs/<job_id>/job_state.json
       "required_test_data": [],
       "risk_level": "low|medium|high",
       "rule_reference": "",
+      "rule_permission_status": "PERMITTED|PROHIBITED|NOT_ESTABLISHED",
       "scope_status": "ALLOW|DENY|UNCERTAIN",
-      "execution_status": "PLANNED|RUNNING|PASS|FAIL|FINDING|SKIPPED_RULE|SKIPPED_SCOPE|SKIPPED_NOT_APPLICABLE|BLOCKED_SETUP|BLOCKED_INFORMATION|NOT_RUN"
+      "execution_status": "CANDIDATE|PLANNED|RUNNING|PASS|FAIL|FINDING|SKIPPED_RULE|SKIPPED_SCOPE|SKIPPED_NOT_APPLICABLE|BLOCKED_SETUP|BLOCKED_INFORMATION|BLOCKED_RULES|NOT_RUN"
     }
   ],
   "test_results": [],
@@ -134,6 +142,21 @@ Owned exclusively by Master Orchestrator; lives at `jobs/<job_id>/job_state.json
 PROFILING | ENVIRONMENT_SETUP | READY_TO_TEST | TESTING | FINDING_REVIEW |
 COVERAGE_REVIEW | COMPLETE | BLOCKED`.
 
+**The CANDIDATE → PLANNED gate.** Attack-Surface Planner identifies tests as
+`CANDIDATE` from attack surface and technology alone — it does not and
+cannot authorize them. A candidate becomes `PLANNED` (and only then eligible
+for delegation to a Phase 8 testing worker) only when **both**:
+
+1. `scope_status == ALLOW` (Scope Guard's verdict), and
+2. `rule_permission_status == PERMITTED` (an explicit, affirmative match in
+   `rules.permitted_testing` — never inferred from the category's absence
+   from `rules.prohibited_testing`).
+
+If `rule_permission_status == PROHIBITED`, the test becomes `SKIPPED_RULE`.
+If it's `NOT_ESTABLISHED` — the rules simply don't address this category —
+the test becomes `BLOCKED_RULES`, never `PLANNED`. Master Orchestrator is
+the only skill that performs this gate (see safety-invariants.md).
+
 ## WorkerInput
 
 What the Master Orchestrator writes to `jobs/<job_id>/inputs/<phase>-input.json`
@@ -145,6 +168,7 @@ before delegating to a worker skill.
   "test_id": "",
   "target": "",
   "scope_verdict": "ALLOW|DENY|UNCERTAIN",
+  "rule_permission_status": "PERMITTED|PROHIBITED|NOT_ESTABLISHED",
   "program_constraints": {
     "permitted": [],
     "prohibited": [],
@@ -164,6 +188,13 @@ before delegating to a worker skill.
 `credentials_reference` is a pointer (e.g. an env var name or secrets-manager
 key), never a raw secret value — see the redaction rule in
 `safety-invariants.md`.
+
+`scope_verdict` and `rule_permission_status` are echoed here for
+defense-in-depth: Master Orchestrator only ever delegates a test that is
+already `PLANNED` (meaning both were already `ALLOW` / `PERMITTED`), but a
+worker skill must still check both fields itself before acting and refuse to
+proceed if either isn't affirmative — never assume a delegation implies
+authorization (invariant #16).
 
 ## WorkerResult
 
