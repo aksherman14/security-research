@@ -129,13 +129,26 @@ etc. — see `workers/README.md` for how to add one). **Only tests with
 `CANDIDATE` or `BLOCKED_RULES` test** (invariant #16). For each selected
 test:
 
+- **Routing.** Look up the test's exact `vulnerability_class` string in the
+  canonical routing table in `contracts.md` ("Canonical `vulnerability_class`
+  values and Phase 8 routing"). An exact match names the worker to delegate
+  to — e.g. `BOLA`, `IDOR`, `HORIZONTAL_AUTHORIZATION`,
+  `VERTICAL_AUTHORIZATION`, `CROSS_ACCOUNT_AUTHORIZATION`,
+  `CROSS_TENANT_AUTHORIZATION`, `BFLA`, `OBJECT_OWNERSHIP_AUTHORIZATION`,
+  and `ROLE_BOUNDARY_AUTHORIZATION` all route to `api-authorization-testing`.
+  No match means no Phase 8 worker exists for that category yet — do not
+  guess a worker that seems "close enough" by name; report it explicitly
+  (e.g. leave it `NOT_RUN` with a note) instead of silently skipping or
+  misrouting it.
 - Re-verify `scope_status == ALLOW` and `rule_permission_status ==
   PERMITTED` immediately before running it — don't rely on a check from
   several phases ago.
 - Confirm the human checkpoint has been satisfied for this specific test if
   it's intrusive or state-changing.
 - When writing this test's `WorkerInput`, set `execution_status: "PLANNED"`
-  (it's only reaching this phase because it already is) and populate
+  (it's only reaching this phase because it already is), copy `http_method`
+  verbatim from the `planned_tests` entry — never invent, widen, or infer a
+  different method than what Attack-Surface Planner set — and populate
   `human_checkpoint`: `required: true` if the test is intrusive/
   state-changing per invariant #7, `false` otherwise; `satisfied: true` only
   once the user has actually confirmed it for this specific test. This lets

@@ -4,8 +4,11 @@ Phase 8 (Testing) is designed to grow. Planned additions include: API
 authorization testing, GraphQL testing, OAuth testing, general
 authentication testing, session testing, IDOR/BOLA testing, business-logic
 testing, WebSocket testing, rate-limit testing, file-upload testing, and
-cloud-configuration testing. None of these exist yet — this folder just
-holds the template and contract they must follow.
+cloud-configuration testing. API authorization testing
+(`.claude/skills/api-authorization-testing/`) is the first of these to be
+implemented, and is a working example of the template and contract below;
+the rest do not exist yet — this folder holds the template and contract
+they must follow.
 
 ## Steps
 
@@ -22,12 +25,14 @@ holds the template and contract they must follow.
      `WorkerInput.scope_verdict` — never re-derive scope yourself,
    - never expand scope or decide the human checkpoint is satisfied,
    - redact evidence and stop at minimum-necessary-proof.
-5. Register it in Master Orchestrator's Phase 8 delegation logic (or just
-   let Master Orchestrator discover it by name when Attack-Surface Planner
-   produces a `vulnerability_class` matching your worker — no code change
-   needed there, but update the Phase 8 section of
-   `.claude/skills/master-orchestrator/SKILL.md` if you want it explicitly
-   named in the phase description).
+5. Register it deterministically: add your worker's canonical
+   `vulnerability_class` values (one row each) to the routing table in
+   `references/contracts.md` ("Canonical `vulnerability_class` values and
+   Phase 8 routing"), and make sure Attack-Surface Planner emits those exact
+   strings for the categories your worker owns. Master Orchestrator routes
+   by exact string match against that table — it does not infer a match
+   from a worker's name or description, so a category with no row in the
+   table will never be delegated to your worker.
 6. Add a short entry to the root `README.md` worker table.
 
 ## Contract every worker must satisfy

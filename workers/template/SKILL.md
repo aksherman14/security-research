@@ -40,6 +40,12 @@ proceeding. In particular:
   classification, `errors` is the explanation. Do not test anyway, and do
   not re-derive scope, permission, or checkpoint status yourself; that's
   Master Orchestrator's job, done before it ever delegated to you.
+- If your test procedure sends a specific HTTP request, check
+  `WorkerInput.http_method` before sending anything: it must be present and
+  exactly one of `GET|POST|PUT|PATCH|DELETE`, and you must send only that
+  exact method — never a different or inferred one. Missing, empty,
+  unrecognized, or requiring inference from `objective`/`target` prose is
+  `block_reason: "INPUT"`, zero requests (see `contracts.md`).
 - You never expand scope and never continue past the minimum proof
   necessary to demonstrate a finding (invariant #11).
 - Redact credentials/tokens/session values from everything you write out

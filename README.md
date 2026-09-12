@@ -78,7 +78,7 @@ contract new workers must follow.
 
 | Worker | Status |
 |---|---|
-| API authorization testing | not yet added |
+| API authorization testing | added — `.claude/skills/api-authorization-testing/` |
 | GraphQL testing | not yet added |
 | OAuth testing | not yet added |
 | Authentication / session testing | not yet added |

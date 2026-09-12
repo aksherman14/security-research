@@ -68,7 +68,13 @@ otherwise.
 11. **Minimum necessary proof only.** Stop the moment a security boundary is
     demonstrated. Never continue extracting data, enumerating further
     records, or pivoting to see "how far it goes" merely to make a finding
-    look more severe.
+    look more severe. A single, strictly restorative request that returns a
+    researcher-controlled resource to its pre-test state is not "further"
+    testing and is allowed after proof — but only when it collects no
+    additional evidence, does not increase impact, and is clearly logged as
+    cleanup/restoration wherever requests are recorded. If restoring would
+    itself add risk, skip it and record a follow-up item instead of sending
+    it.
 12. **Controlled accounts/objects over real third-party data, always.** For
     any cross-account test (IDOR/BOLA-style or similar), both accounts must
     be researcher-controlled test accounts. Never touch a real third party's

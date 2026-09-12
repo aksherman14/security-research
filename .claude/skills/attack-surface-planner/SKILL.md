@@ -31,10 +31,28 @@ For every applicable vulnerability class / component combination on each
 ALLOW asset, produce a `planned_tests` entry (per `contracts.md`):
 
 ```
-test_id, asset, component, vulnerability_class, prerequisites,
+test_id, asset, component, vulnerability_class, http_method, prerequisites,
 required_accounts, required_test_data, risk_level, rule_reference,
 rule_permission_status, scope_status, execution_status
 ```
+
+When a candidate falls into a category that already has a Phase 8 worker,
+set `vulnerability_class` to that worker's exact canonical value from
+`contracts.md`'s routing table — never a paraphrase. For authorization
+boundaries this means exactly one of: `BOLA`, `IDOR`,
+`HORIZONTAL_AUTHORIZATION`, `VERTICAL_AUTHORIZATION`,
+`CROSS_ACCOUNT_AUTHORIZATION`, `CROSS_TENANT_AUTHORIZATION`, `BFLA`,
+`OBJECT_OWNERSHIP_AUTHORIZATION`, `ROLE_BOUNDARY_AUTHORIZATION`. Master
+Orchestrator's Phase 8 delegation is an exact string match against that
+table, so a paraphrase (e.g. "insecure direct object reference" instead of
+`IDOR`) means the test silently never gets a worker.
+
+Set `http_method` to the exact HTTP method (`GET|POST|PUT|PATCH|DELETE`)
+this specific candidate would use, when it's a specific request-level test;
+leave it `""` when the candidate isn't yet tied to one concrete request.
+Never set a state-changing method (`POST`/`PUT`/`PATCH`/`DELETE`) just
+because "API authorization testing" in general is permitted — only when the
+specific request you're proposing actually requires that method.
 
 **You identify candidates from attack surface and technology alone — you do
 not authorize them.** That gate belongs to Master Orchestrator alone

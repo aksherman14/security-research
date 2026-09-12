@@ -114,6 +114,7 @@ Owned exclusively by Master Orchestrator; lives at `jobs/<job_id>/job_state.json
       "asset": "",
       "component": "",
       "vulnerability_class": "",
+      "http_method": "",
       "prerequisites": [],
       "required_accounts": [],
       "required_test_data": [],
@@ -157,6 +158,60 @@ If it's `NOT_ESTABLISHED` — the rules simply don't address this category —
 the test becomes `BLOCKED_RULES`, never `PLANNED`. Master Orchestrator is
 the only skill that performs this gate (see safety-invariants.md).
 
+`http_method` is `""` (not tied to one specific HTTP request) or exactly one
+of `GET|POST|PUT|PATCH|DELETE` — the single method this candidate would use,
+if it's a specific request-level test. Attack-Surface Planner sets it when
+it creates the candidate; it is never widened, narrowed, or guessed later by
+Master Orchestrator or by a Phase 8 worker. A worker whose test procedure
+sends a specific HTTP request must treat a missing/empty/unrecognized
+`http_method` on the `WorkerInput` it receives (below) as ineligible to
+execute — never infer the method from `objective` or `target` prose.
+
+## Canonical `vulnerability_class` values and Phase 8 routing
+
+`vulnerability_class` is free text for categories that don't yet have a
+dedicated Phase 8 worker (see `workers/README.md`). For a category that
+*does* have a worker, Attack-Surface Planner must emit one of that worker's
+canonical values verbatim — never a paraphrase — so Master Orchestrator's
+routing below is a deterministic string match, not a semantic guess.
+
+Authorization-boundary categories, routed to `api-authorization-testing`:
+
+- `BOLA`
+- `IDOR`
+- `HORIZONTAL_AUTHORIZATION`
+- `VERTICAL_AUTHORIZATION`
+- `CROSS_ACCOUNT_AUTHORIZATION`
+- `CROSS_TENANT_AUTHORIZATION`
+- `BFLA`
+- `OBJECT_OWNERSHIP_AUTHORIZATION`
+- `ROLE_BOUNDARY_AUTHORIZATION`
+
+| `vulnerability_class` (exact string) | Phase 8 worker |
+|---|---|
+| `BOLA` | `api-authorization-testing` |
+| `IDOR` | `api-authorization-testing` |
+| `HORIZONTAL_AUTHORIZATION` | `api-authorization-testing` |
+| `VERTICAL_AUTHORIZATION` | `api-authorization-testing` |
+| `CROSS_ACCOUNT_AUTHORIZATION` | `api-authorization-testing` |
+| `CROSS_TENANT_AUTHORIZATION` | `api-authorization-testing` |
+| `BFLA` | `api-authorization-testing` |
+| `OBJECT_OWNERSHIP_AUTHORIZATION` | `api-authorization-testing` |
+| `ROLE_BOUNDARY_AUTHORIZATION` | `api-authorization-testing` |
+
+This table is the single source of truth for Phase 8 delegation and is
+meant to grow: a new worker added per `workers/README.md` adds its own
+canonical values and one row per value here, rather than maintaining a
+separate mapping elsewhere. Master Orchestrator looks up a `PLANNED` test's
+exact `vulnerability_class` string in this table:
+
+- an exact match → delegate to the mapped worker.
+- no match (the category has no worker yet, or a value outside this table
+  was used) → there is no Phase 8 worker for this test. Do not guess or
+  route it to a worker that seems "close enough" by name — report it
+  plainly (e.g. `BLOCKED_INFORMATION` with a note naming the unmatched
+  `vulnerability_class`) rather than silently dropping or misrouting it.
+
 ## WorkerInput
 
 What the Master Orchestrator writes to `jobs/<job_id>/inputs/<phase>-input.json`
@@ -167,6 +222,7 @@ before delegating to a worker skill.
   "job_id": "",
   "test_id": "",
   "target": "",
+  "http_method": "",
   "scope_verdict": "ALLOW|DENY|UNCERTAIN",
   "rule_permission_status": "PERMITTED|PROHIBITED|NOT_ESTABLISHED",
   "execution_status": "CANDIDATE|PLANNED|RUNNING|PASS|FAIL|FINDING|SKIPPED_RULE|SKIPPED_SCOPE|SKIPPED_NOT_APPLICABLE|BLOCKED_SETUP|BLOCKED_INFORMATION|BLOCKED_RULES|NOT_RUN",
@@ -193,6 +249,18 @@ before delegating to a worker skill.
 `credentials_reference` is a pointer (e.g. an env var name or secrets-manager
 key), never a raw secret value — see the redaction rule in
 `safety-invariants.md`.
+
+Each entry in `environment.controlled_objects` must include
+`researcher_controlled: true` (boolean) before any worker may use it on
+either side of a cross-boundary test. A missing field, or
+`researcher_controlled: false`, means the object must be treated as **not**
+researcher-controlled — fail closed — never inferred as controlled merely
+from appearing in this array or from how it's labeled.
+
+`http_method` here is copied verbatim from the `planned_tests` entry (see
+`JobState` above) that this `WorkerInput` was generated from — Master
+Orchestrator never sets a different value than what Attack-Surface Planner
+planned.
 
 `scope_verdict`, `rule_permission_status`, `execution_status`, and
 `human_checkpoint` are all echoed here for defense-in-depth: Master
@@ -255,6 +323,15 @@ and mirrors as a short plain-text summary in its final response.
   "follow_up_required": []
 }
 ```
+
+`requests_made` is a redacted array of every request the worker actually
+sent — one entry per request, at minimum `{"method": "", "url": "",
+"principal": "", "purpose": "", "status_code": 0}`, where `purpose` is a
+short tag such as `"baseline"`, `"boundary"`, or `"restoration"` — and must
+never contain a raw credential, cookie, or secret value (invariant #13; same
+redaction standard as `evidence`). Populate it for every request sent
+regardless of outcome, including a passing/no-finding result; leave it `[]`
+only when zero requests were sent, e.g. a preflight `BLOCKED` result.
 
 `status` is exactly this four-value enum and nothing else. **`PASS`,
 `FINDING`, `BLOCKED_SETUP`, and `BLOCKED_INFORMATION` are not
@@ -322,7 +399,10 @@ The mapping a worker's result implies for Master Orchestrator:
 - `status: "NEEDS_REVIEW"` or `"ERROR"` (`block_reason: "NONE"`) map onto
   themselves; Master Orchestrator decides the resulting `execution_status`
   case by case (e.g. `NOT_RUN` plus a note, or surfacing the error to the
-  user).
+  user). A worker that stops because of a 5xx, timeout, degraded latency, or
+  other availability/transport anomaly (invariant #9) uses exactly this
+  case — `status: "NEEDS_REVIEW"`, `block_reason: "NONE"` — never a
+  fabricated `candidate_finding` and never a new `block_reason` value.
 
 ## FindingCandidate
 
