@@ -134,12 +134,31 @@ test:
   several phases ago.
 - Confirm the human checkpoint has been satisfied for this specific test if
   it's intrusive or state-changing.
+- When writing this test's `WorkerInput`, set `execution_status: "PLANNED"`
+  (it's only reaching this phase because it already is) and populate
+  `human_checkpoint`: `required: true` if the test is intrusive/
+  state-changing per invariant #7, `false` otherwise; `satisfied: true` only
+  once the user has actually confirmed it for this specific test. This lets
+  the worker independently verify eligibility rather than trusting the
+  delegation itself (invariant #16).
 - Delegate via the same `WorkerInput` → worker skill → `WorkerResult`
   pattern as any other phase.
 - On any sign of availability impact (invariant #9), stop that test, mark it
   `BLOCKED`, and surface it — do not retry more aggressively.
 - Redact evidence per invariant #13 before it lands in
   `evidence/redacted/` or `job_state.json`.
+- When merging a `WorkerResult` back in, apply the `status`/`block_reason` →
+  `execution_status` mapping in `contracts.md` (`OK`+finding → `FINDING`,
+  `OK` alone → `PASS`, `BLOCKED`+`SETUP` → `BLOCKED_SETUP`,
+  `BLOCKED`+`INFORMATION` → `BLOCKED_INFORMATION`) — never copy a worker's
+  `status` value directly into `execution_status`, since the two enums
+  aren't the same. A `BLOCKED`+`SCOPE`/`RULES`/`INPUT` result means the
+  worker's own preflight caught something your Phase 7 gating should have
+  already ruled out — treat it as a signal to re-check that test's scope
+  and rule status rather than a normal terminal outcome. A
+  `BLOCKED`+`CHECKPOINT` result means you delegated a test whose checkpoint
+  wasn't actually satisfied — get the checkpoint confirmed before
+  redelegating, don't just retry.
 
 ### Phase 9 — Finding Evaluation → `ineligible-finding-filter`
 Collect `candidate_finding` entries from test results and delegate them.

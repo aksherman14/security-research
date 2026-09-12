@@ -13,18 +13,35 @@ REPLACE-ME: one paragraph on what this worker tests and how.
 Read `references/safety-invariants.md` and `references/contracts.md` before
 proceeding. In particular:
 
-- You may only test the specific `target` your `WorkerInput` names, and only
-  after confirming **both** `scope_verdict == "ALLOW"` **and**
-  `rule_permission_status == "PERMITTED"` in that input. If either isn't
-  affirmative, stop and report `status: "BLOCKED"` — do not test anyway,
-  and do not re-derive scope or permission yourself; that's Master
-  Orchestrator's job, done before it ever delegated to you (invariant #16).
-  A delegation happening at all does not by itself imply authorization —
-  check the fields.
-- You never expand scope, never decide the human checkpoint has been
-  satisfied (that's Master Orchestrator's call before it delegates to you),
-  and never continue past the minimum proof necessary to demonstrate a
-  finding (invariant #11).
+- Before sending any request, verify **all four** of the following from
+  your own `WorkerInput` — never assume any of them from the fact that you
+  were delegated to at all (invariant #16):
+
+  ```
+  (scope_verdict == "ALLOW")
+  AND (rule_permission_status == "PERMITTED")
+  AND (execution_status == "PLANNED")
+  AND (
+    (human_checkpoint.required == false)
+    OR (human_checkpoint.satisfied == true)
+  )
+  ```
+
+  If any part of this is false — including a missing/absent
+  `human_checkpoint` object, which counts as ineligible, not as
+  `required: false` — stop and report `status: "BLOCKED"` with the matching
+  `block_reason`, checked in this order: `"INPUT"` if `WorkerInput` itself
+  is missing a required field or has an unrecognized enum value (check this
+  first, before evaluating the formula at all), else `"SCOPE"` if
+  `scope_verdict != "ALLOW"`, else `"RULES"` if `rule_permission_status !=
+  "PERMITTED"` or `execution_status != "PLANNED"`, else `"CHECKPOINT"` if
+  the checkpoint clause fails. Put the specific failing field in `errors` as
+  human-readable detail — `block_reason` is the machine-readable
+  classification, `errors` is the explanation. Do not test anyway, and do
+  not re-derive scope, permission, or checkpoint status yourself; that's
+  Master Orchestrator's job, done before it ever delegated to you.
+- You never expand scope and never continue past the minimum proof
+  necessary to demonstrate a finding (invariant #11).
 - Redact credentials/tokens/session values from everything you write out
   (invariant #13).
 - If you observe repeated 5xx responses or degraded latency, stop and mark
@@ -34,7 +51,8 @@ proceeding. In particular:
 ## Input
 
 Read your `WorkerInput` from the path in `$ARGUMENTS` (see `contracts.md`
-for the shape): `target`, `scope_verdict`, `program_constraints`,
+for the shape): `target`, `scope_verdict`, `rule_permission_status`,
+`execution_status`, `human_checkpoint`, `program_constraints`,
 `environment` (controlled accounts/objects to use), `objective`, and
 `stopping_condition`.
 
@@ -59,6 +77,7 @@ Write to `jobs/<job_id>/outputs/<test_id>-output.json` following the
 {
   "test_id": "",
   "status": "OK|BLOCKED|NEEDS_REVIEW|ERROR",
+  "block_reason": "NONE|SETUP|INFORMATION|CHECKPOINT|SCOPE|RULES|INPUT",
   "requests_made": [],
   "observations": [],
   "evidence": [],
@@ -68,6 +87,21 @@ Write to `jobs/<job_id>/outputs/<test_id>-output.json` following the
   "follow_up_required": []
 }
 ```
+
+`status` is exactly this four-value enum — never write `PASS`, `FINDING`,
+`BLOCKED_SETUP`, or `BLOCKED_INFORMATION` into it; those are
+`execution_status` values Master Orchestrator assigns when merging your
+result (see `contracts.md`).
+
+`block_reason` is required whenever `status` is `"BLOCKED"`, and must be
+`"NONE"` for every other status — never a worker-specific value; use one of
+the seven canonical values in `contracts.md`. Preflight failures (before
+you send any request) use `INPUT`/`SCOPE`/`RULES`/`CHECKPOINT` as above. A
+block discovered *during* the test — a required controlled account/object
+turns out missing, or a required identifier/endpoint detail is unavailable
+— uses `SETUP` or `INFORMATION` respectively. Either way, say plainly in
+`errors`/`follow_up_required` what specifically is missing so Master
+Orchestrator can map it correctly.
 
 ## Return to the orchestrator
 

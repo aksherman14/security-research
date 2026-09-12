@@ -169,6 +169,11 @@ before delegating to a worker skill.
   "target": "",
   "scope_verdict": "ALLOW|DENY|UNCERTAIN",
   "rule_permission_status": "PERMITTED|PROHIBITED|NOT_ESTABLISHED",
+  "execution_status": "CANDIDATE|PLANNED|RUNNING|PASS|FAIL|FINDING|SKIPPED_RULE|SKIPPED_SCOPE|SKIPPED_NOT_APPLICABLE|BLOCKED_SETUP|BLOCKED_INFORMATION|BLOCKED_RULES|NOT_RUN",
+  "human_checkpoint": {
+    "required": false,
+    "satisfied": false
+  },
   "program_constraints": {
     "permitted": [],
     "prohibited": [],
@@ -189,12 +194,47 @@ before delegating to a worker skill.
 key), never a raw secret value — see the redaction rule in
 `safety-invariants.md`.
 
-`scope_verdict` and `rule_permission_status` are echoed here for
-defense-in-depth: Master Orchestrator only ever delegates a test that is
-already `PLANNED` (meaning both were already `ALLOW` / `PERMITTED`), but a
-worker skill must still check both fields itself before acting and refuse to
-proceed if either isn't affirmative — never assume a delegation implies
-authorization (invariant #16).
+`scope_verdict`, `rule_permission_status`, `execution_status`, and
+`human_checkpoint` are all echoed here for defense-in-depth: Master
+Orchestrator only ever delegates a test it has already gated to `PLANNED`
+(meaning `scope_verdict == ALLOW` and `rule_permission_status == PERMITTED`
+already held, and — if the test is intrusive or state-changing — the human
+checkpoint was already satisfied). But a worker skill must still check every
+one of these fields itself before acting, and must refuse to proceed unless
+**all** of the following hold — parenthesized so there is no
+boolean-precedence ambiguity:
+
+```
+(scope_verdict == "ALLOW")
+AND (rule_permission_status == "PERMITTED")
+AND (execution_status == "PLANNED")
+AND (
+  (human_checkpoint.required == false)
+  OR (human_checkpoint.satisfied == true)
+)
+```
+
+A delegation happening at all never by itself implies authorization —
+never assume any of these fields from the fact that a worker was invoked;
+read and check each one (invariant #16, and the human-checkpoint
+requirement in invariant #7).
+
+`human_checkpoint.required` reflects whether Master Orchestrator determined
+this specific test is intrusive or state-changing and therefore needed the
+checkpoint at all (invariant #7); `human_checkpoint.satisfied` reflects
+whether the user actually confirmed it for this specific test. Both default
+to `false` — a worker must never treat a missing/absent `human_checkpoint`
+object as equivalent to `required: false`; treat it as ineligible until the
+field is explicitly present and passes the formula above.
+
+When a worker's own preflight check fails, its `WorkerResult` reports
+`status: "BLOCKED"` with the `block_reason` matching which part of the
+formula failed: `"INPUT"` if `WorkerInput` itself is malformed/incomplete
+(checked first), `"SCOPE"` if `scope_verdict != "ALLOW"`, `"RULES"` if
+`rule_permission_status != "PERMITTED"` or `execution_status != "PLANNED"`,
+or `"CHECKPOINT"` if the checkpoint clause fails. See `block_reason` in
+`WorkerResult` below for the full enum and Master Orchestrator's handling of
+each.
 
 ## WorkerResult
 
@@ -205,6 +245,7 @@ and mirrors as a short plain-text summary in its final response.
 {
   "test_id": "",
   "status": "OK|BLOCKED|NEEDS_REVIEW|ERROR",
+  "block_reason": "NONE|SETUP|INFORMATION|CHECKPOINT|SCOPE|RULES|INPUT",
   "requests_made": [],
   "observations": [],
   "evidence": [],
@@ -214,6 +255,74 @@ and mirrors as a short plain-text summary in its final response.
   "follow_up_required": []
 }
 ```
+
+`status` is exactly this four-value enum and nothing else. **`PASS`,
+`FINDING`, `BLOCKED_SETUP`, and `BLOCKED_INFORMATION` are not
+`WorkerResult.status` values** — they belong to `planned_tests[].execution_status`
+(see `JobState`) and are values Master Orchestrator assigns when it merges a
+`WorkerResult` into `job_state.json`, never something a worker skill writes
+into `status` itself.
+
+`block_reason` is a small, generic, machine-readable enum every worker uses
+the same way — it is not a place for worker-specific reason codes:
+
+- `NONE` — result is not blocked.
+- `SETUP` — a required controlled account/resource/environment is missing.
+- `INFORMATION` — required endpoint/request/identifier information is
+  unavailable.
+- `CHECKPOINT` — the required human checkpoint is not satisfied.
+- `SCOPE` — the worker's own scope preflight failed (`scope_verdict` wasn't
+  `ALLOW`).
+- `RULES` — the worker's own permission preflight failed
+  (`rule_permission_status` wasn't `PERMITTED`, or `execution_status`
+  wasn't `PLANNED`).
+- `INPUT` — `WorkerInput` itself is missing, malformed, or internally
+  inconsistent (e.g. an unrecognized enum value, a `human_checkpoint`
+  object missing one of its two booleans).
+
+Rules:
+
+1. `block_reason` is **required** (must be a value other than `NONE`) when
+   `status == "BLOCKED"`.
+2. `block_reason` **must be `"NONE"`** when `status` is `"OK"`,
+   `"NEEDS_REVIEW"`, or `"ERROR"` — a non-`NONE` reason paired with a
+   non-`BLOCKED` status is an invalid result.
+3. Never invent a worker-specific value for this field — if none of the
+   seven values fit, that's a signal the worker needs a genuinely new
+   category added here first, not a local workaround.
+4. Human-readable detail (which account is missing, which identifier is
+   unavailable, etc.) still goes in `errors` / `follow_up_required` as
+   before — `block_reason` is the machine-readable classification, not a
+   replacement for the prose explanation.
+
+The mapping a worker's result implies for Master Orchestrator:
+
+- `status: "OK"` with `candidate_finding` populated → Master Orchestrator
+  records `execution_status: "FINDING"`.
+- `status: "OK"` with `candidate_finding: null` → Master Orchestrator
+  records `execution_status: "PASS"`.
+- `status: "BLOCKED"`, `block_reason: "SETUP"` → `execution_status:
+  "BLOCKED_SETUP"`.
+- `status: "BLOCKED"`, `block_reason: "INFORMATION"` → `execution_status:
+  "BLOCKED_INFORMATION"`.
+- `status: "BLOCKED"`, `block_reason: "CHECKPOINT"` → `execution_status`
+  stays `"PLANNED"` (unchanged) and Master Orchestrator surfaces the
+  unsatisfied checkpoint to the user rather than treating the test as
+  resolved — this is a delegation the orchestrator should not have made
+  yet, not a terminal outcome for the test.
+- `status: "BLOCKED"`, `block_reason: "SCOPE"` or `"RULES"` → treat as a
+  signal the orchestrator's own gating was inconsistent with what the
+  worker independently derived (this should not happen if Phase 7 gated
+  correctly); Master Orchestrator re-runs Scope Guard / re-checks
+  `rule_permission_status` for this test rather than silently trusting
+  either side.
+- `status: "BLOCKED"`, `block_reason: "INPUT"` → Master Orchestrator
+  treats its own `WorkerInput` write as suspect and regenerates it rather
+  than retrying the same delegation unchanged.
+- `status: "NEEDS_REVIEW"` or `"ERROR"` (`block_reason: "NONE"`) map onto
+  themselves; Master Orchestrator decides the resulting `execution_status`
+  case by case (e.g. `NOT_RUN` plus a note, or surfacing the error to the
+  user).
 
 ## FindingCandidate
 
@@ -238,3 +347,22 @@ Produced during testing, refined by Ineligible Finding Filter.
   "rule_references": []
 }
 ```
+
+This is the only finding shape. A test-type worker's vulnerability-class-
+specific concepts (e.g. which principal acted, which boundary variable
+changed, before/after state for a write) must map into these existing
+fields rather than growing a parallel, worker-specific schema:
+
+- acting principal / credential used → `test_accounts`
+- the specific boundary variable changed (resource ID, org ID, role, etc.)
+  and the expected vs. actual result → `expected_behavior` /
+  `observed_behavior`
+- which authorization boundary was crossed (ownership, tenant, role,
+  function-level, etc.) → `security_boundary`
+- raw requests/responses (redacted per invariant #13), before/after state
+  for write tests, timestamps → `requests` / `responses` / `evidence`
+- which program rule made this test permitted → `rule_references`
+
+If a worker finds it genuinely cannot represent something it needs in these
+fields, that's a signal to raise it for a contract change — not to invent a
+worker-local field silently.
