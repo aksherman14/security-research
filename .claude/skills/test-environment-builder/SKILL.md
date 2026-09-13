@@ -378,12 +378,224 @@ worker would.
   `MISSING_CREDENTIAL_REFERENCE`, `UNSUPPORTED_SETUP_ACTION`) ever appears
   as a canonical `status` or `block_reason` value.
 
-## What this version does not implement
+## Slice 2 — the generic adapter contract and Adapter #1 (Shopify)
 
-No live Shopify (or any other platform) adapter behavior, no credential
-resolution, no file-based persistence/resume, and no Master Orchestrator
-integration yet. Those land in later revisions on top of this contract
-without changing anything documented here.
+Slice 1 shipped the eligibility contract with zero live adapters — every
+`adapter_id` failed closed as `ADAPTER_REQUIRED`. Slice 2 adds the actual
+adapter mechanism, kept strictly platform-agnostic, plus exactly one
+concrete adapter to prove it. **The architecture goal is that adding
+HackerOne, Bugcrowd, Intigriti, YesWeHack, a private program, an
+internal/company-authorized system, a custom API target, or a user-owned
+lab means writing and registering one small adapter object — never
+changing this worker's dispatch logic or Master Orchestrator.**
+
+**Adapter registry.** A small, platform-neutral registry maps
+`platform_id` → adapter object: `register(adapter)`, `get(platform_id)`,
+`supports(platform_id)`. EXECUTE mode looks up `setup_action.adapter_id`
+in this registry and calls exactly one method
+(`execute_setup_action(worker_input, setup_action, transport,
+resolve_credential)`) on whatever it gets back. **There is no per-platform
+branching anywhere in this dispatch path** — no `if adapter_id ==
+<platform> / elif ...`. An unregistered `adapter_id` still fails exactly
+as Slice 1 documented: `status: "BLOCKED"`, `block_reason: "SETUP"`, local
+`setup_reason_code: "ADAPTER_REQUIRED"` — this behavior is unchanged, not
+superseded, by having one real adapter registered now.
+
+**Capability model.** Each adapter declares an immutable set of
+capabilities from a small fixed vocabulary (`verify_environment`,
+`create_environment`, `verify_resource`, `create_resource`,
+`browser_required`, `oauth_required`). This worker asks an adapter what it
+supports; it never hardcodes what a specific platform can or can't do.
+
+**Adapter #1: Shopify.** The thinnest useful proof of the interface, not a
+complete Shopify automation system. Declares
+`capabilities: {verify_resource, create_resource}` and supports exactly
+two mechanically-executable `action_type` values, each capped at one Admin
+API request per EXECUTE invocation:
+
+- `VERIFY_STORE` — one `GET .../admin/api/<version>/shop.json` read,
+  confirming the supplied credential reference authenticates against the
+  exact store host already established by the upstream scope/ownership
+  pipeline, and that the response's own `myshopify_domain` matches that
+  host before any ownership is recorded.
+- `CREATE_PRODUCT` — one `POST .../admin/api/<version>/products.json`
+  write, only once `researcher_owned_target: true` **and** a non-empty
+  `researcher_owned_target_evidence` reference are both already present on
+  the `SetupAction` (parent-environment ownership already independently
+  proven — see "Ownership provenance cannot self-attest" below — never a
+  bare boolean with nothing behind it), a single `product.title` is
+  supplied, and every upstream gate (automation permission, Scope Guard,
+  3a, 8a, safety checkpoint, the canonical eligibility formula) has already
+  cleared. Never creates more than one product per action — there is no
+  batch/list code path.
+
+Both actions require an explicit `api_version` on the `SetupAction` (a
+generic pass-through field this worker doesn't interpret) — a missing
+version fails closed (`block_reason: "INFORMATION"`) before any network
+call, never a guessed/assumed current version. Both require an exact
+`host` ending in `.myshopify.com` (never a bare suffix, never an
+arbitrary external host) — the adapter never enumerates stores or derives
+unrelated merchant domains. All Shopify-specific knowledge — the host
+suffix, Admin API path shape, `X-Shopify-Access-Token` header, product
+payload shape, response parsing — lives inside the adapter class alone.
+
+**Actions that remain human-required, by design, in every future
+revision, not just this one:** Partner/account signup, store creation
+through the web UI, email verification, CAPTCHA, MFA, OAuth consent, terms
+acceptance, app installation requiring browser/user interaction,
+payment/billing setup, identity checks, and anti-abuse challenges. A
+`SetupAction` whose `action_type` names one of these returns
+`HUMAN_ACTION_REQUIRED` immediately (zero network), carrying a local
+`setup_reason_code` such as `ACCOUNT_SIGNUP_UI`, `STORE_CREATION_UI`,
+`EMAIL_VERIFICATION`, `CAPTCHA`, `MFA`, `OAUTH_CONSENT`,
+`TERMS_ACCEPTANCE`, `APP_INSTALLATION_UI`, `PAYMENT_BILLING_SETUP`,
+`IDENTITY_CHECK`, or `ANTI_ABUSE_CHALLENGE` — extending, never replacing,
+Slice 1's four local reason codes. `CREDENTIAL_PERSISTENCE_LIMITATION` is
+reserved for the same purpose if a future adapter ever needs to say "this
+platform's credential can't be represented as a bare `env:<KEY>`
+reference" — Shopify's v1 adapter never needs it.
+
+**Credential resolution (now implemented, still reference-only).** `env:
+<KEY>` is resolved via the process environment only, at the moment of
+dispatch, never before and never persisted. A missing or unset reference
+is `MISSING_CREDENTIAL_REFERENCE` (zero network) — never a fallback, never
+a prompt embedded in evidence. The resolved secret is used only to build
+the one outgoing request's headers; it is never included in
+`requests_made`, `observations`, `evidence`, `errors`, `warnings`,
+`follow_up_required`, or any exception text this worker produces.
+
+**One action, one request — mandatory, imperative.** For the one
+`SetupAction` an EXECUTE invocation was gated to dispatch:
+
+- Issue **at most one** HTTP request.
+- The instant that request returns (any status) or fails (timeout,
+  connection error, transport exception), **immediately stop all network
+  activity** and produce the `WorkerResult`.
+- **Never** retry the same request.
+- **Never** follow a redirect.
+- **Never** send a second request to "validate," "confirm," or "double
+  check" the first one's result.
+- **Never** paginate.
+- **Never** poll.
+- **Never** send a "corrective" request (e.g. retrying with a different
+  header, a different casing, a different path guess).
+- **Never** send a "helpful" follow-up request the human didn't explicitly
+  gate (e.g. fetching the created product back to show it to the user).
+- **Never** chain straight into the next `SetupAction` — that always
+  requires a brand new PLAN → fresh Scope Guard/3a/8a/`AUTOMATION_PERMISSION`/
+  checkpoint gate sequence → a new EXECUTE invocation, exactly as "Absolute
+  rule" above already requires for any live action.
+
+**Architecture limitation — read this before assuming enforcement is
+structural.** This worker is executed by an LLM subagent following this
+document, via whatever request-capable tool that subagent's environment
+exposes (e.g. a shell/HTTP tool) — **not** by calling into the deterministic
+Python reference implementation in `tests/test_environment_builder.py`.
+This project's execution model has no capability-level mechanism (a
+single-use request token, a request-budget parameter enforced by the tool
+boundary, a wrapper that revokes network access after the first call, or
+any equivalent) that would make the one-request rule structurally
+impossible to violate at the tool layer. **The one-request rule above is
+therefore enforced at the instruction level: this worker complies with it
+because this document requires it, not because the environment prevents a
+second request.** `tests/test_environment_builder.py`'s `MockTransport`
+enforcing a request budget proves the *documented reference logic* is
+internally consistent and never *designed* to send more than one request
+per action — it is not evidence that a live run of this skill is
+mechanically incapable of a second request, and no report or summary from
+this worker may claim otherwise. If a future revision of the execution
+environment exposes a real capability-level request-budget mechanism, this
+document should be updated to require using it explicitly, and this
+limitation note removed. Until then: **a live run's actual request count
+should eventually be spot-checked against this document's one-request
+expectation** (comparing real execution transcripts to the reference
+implementation's expectations) — this is a note for a future, small
+verification step, not something this revision builds.
+
+**Redirect suppression.** This worker is not told which specific HTTP tool
+its execution environment provides, and cannot assume one exposes an
+explicit "disable redirect following" setting. Because a followed redirect
+could resend the resolved credential to an address nobody gated, the rule
+is unconditional regardless of tool capability: **observe the first
+response's status code and stop — never let the underlying tool
+transparently follow a `3xx` and report only the final hop.** If the tool
+being used is known to auto-follow redirects with no way to disable that,
+this worker must not use it for a credentialed request at all — that is a
+capability gap, and the correct response is `BLOCKED`/`SETUP` (a required
+capability is unavailable), never sending the request through a mechanism
+that might leak the credential to an unvetted host. When a `3xx` **is**
+observed as the direct, unfollowed response: `status: "NEEDS_REVIEW"`,
+`block_reason: "NONE"` (per the mapping table below), request count stays
+at exactly one, and no request is ever sent to the redirect's `Location`.
+
+**Never infer, reconstruct, assume, or manufacture missing authorization.**
+This applies to every one of the following, individually: `scope_verdict`,
+`rule_permission_status`, `execution_status`, `human_checkpoint`,
+researcher-controlled ownership, and (though this worker cannot check it
+directly — see below) `AUTOMATION_PERMISSION`. A missing key, an
+unrecognized enum value, or a value that's merely ambiguous is a hard stop
+**before any network call** — never treated as "probably fine," never
+inferred from a similar-looking prior test, and never inferred from
+anything the live request itself would reveal (credential validity,
+successful authentication, exact host match, or plain harmlessness of the
+action never substitutes for an actually-present, actually-favorable
+authorization field). This worker cannot see `AUTOMATION_PERMISSION`
+directly — it is not part of `WorkerInput` — so this worker's contribution
+to that particular guarantee is structural, not a runtime check: it never
+sends a request except when Master invokes EXECUTE, and Master's own
+"Automation permission gate" (`master-orchestrator/SKILL.md`) is what
+must never invoke EXECUTE without a currently-`APPROVED`,
+snapshot-matching decision. Every field this worker *can* see
+(`scope_verdict`, `rule_permission_status`, `execution_status`,
+`human_checkpoint`) is independently re-verified via the canonical
+eligibility formula above regardless of why or how this invocation
+happened, exactly as invariant #16 requires.
+
+**Ownership provenance cannot self-attest.** `researcher_owned_target:
+true` on a `CREATE_PRODUCT` `SetupAction` is not, by itself, sufficient —
+a bare boolean with nothing behind it is exactly the kind of
+self-manufactured authorization the previous paragraph forbids. `CREATE_
+PRODUCT` additionally requires a non-empty
+`researcher_owned_target_evidence` string on the same `SetupAction`,
+referencing the independent prior action that actually established
+control (e.g. the `creation_evidence_reference` a completed `VERIFY_STORE`
+already produced) — both must be present, and this worker never accepts
+one without the other. This evidence reference is never generated by this
+worker for its own use; it must already exist because something else
+(a prior completed, gated action) produced it. A `CREATE_PRODUCT` action
+that lacks either field is `BLOCKED`/`SETUP`, zero requests — full stop,
+regardless of how favorable everything else about the request looks. A
+successful `CREATE_PRODUCT`'s own resulting provenance (`researcher_
+controlled: true`, `created_by_framework: true`, `created_for_engagement:
+true`, ...) describes the **newly created product only** — it can never
+retroactively satisfy the precondition that authorized creating it.
+
+**`VERIFY_STORE` does not overclaim.** A successful credential-authenticated
+response whose `myshopify_domain` matches the exact expected host
+establishes exactly two things: the environment is reachable, and the
+supplied credential is valid for that specific expected controlled
+environment. It records `researcher_controlled: true` on that basis (an
+authenticated, host-matched Admin API response is real evidence of
+control, not a bare assertion), together with a `verification_basis`
+string in the same observation naming exactly what was checked — but it
+never implies anything stronger than that (e.g. it says nothing about who
+else might also have access, whether the store is a "dedicated" dev store,
+or any other property the response didn't actually demonstrate).
+
+**Host normalization.** Cheap and deterministic only — no IDN/homograph
+handling, no wildcard expansion, no related-domain inference, no merchant
+enumeration. Before comparing a `SetupAction`'s `host` against the
+expected `.myshopify.com` pattern: lowercase it, reject it outright if it
+contains a path/query/fragment character (`/`, `?`, `#`) or whitespace (a
+bare host was expected, not a URL), and strip a single trailing dot (DNS
+root-label notation) before the exact-suffix comparison. No partial match,
+no case-insensitive-but-otherwise-loose comparison, and no exception for
+"looks close enough."
+
+**Still not implemented:** file-based persistence/resume, Master
+Orchestrator integration, and every other adapter (HackerOne, Bugcrowd,
+Intigriti, YesWeHack, custom/internal targets). Those remain later slices
+on top of this same, unchanged contract.
 
 ## Output
 
