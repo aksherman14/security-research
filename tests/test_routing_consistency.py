@@ -1,20 +1,23 @@
 """
 Regression test guarding against drift between the single canonical
 `vulnerability_class` -> Phase 8 worker routing table in
-references/contracts.md and the three places that must stay in sync with it:
+references/contracts.md and the places that must stay in sync with it:
 
 - .claude/skills/master-orchestrator/SKILL.md   (Phase 8 routing instructions)
 - .claude/skills/attack-surface-planner/SKILL.md (canonical class emission rules)
-- .claude/skills/api-authorization-testing/SKILL.md (the worker's own declared
+- .claude/skills/api-authorization-testing/SKILL.md (Skill #9's own declared
   canonical class list)
+- .claude/skills/oauth-authentication-testing/SKILL.md (Skill #11's own
+  declared canonical class list)
 
 This test parses contracts.md's routing table as the single source of truth
 and does not maintain an independent hard-coded vocabulary list of its own --
-it fails if any of the three consumer documents falls out of sync with that
-table: a class added/removed/renamed there but not reflected in Master
-Orchestrator's routing text, a non-canonical class referenced by Attack-
-Surface Planner, or a canonical authorization class no longer mapped to
-api-authorization-testing.
+it fails if any consumer document falls out of sync with that table: a class
+added/removed/renamed there but not reflected in Master Orchestrator's
+routing text, a non-canonical class referenced by Attack-Surface Planner, a
+canonical authorization class no longer mapped to api-authorization-testing,
+or a canonical OAuth/authentication class no longer mapped to
+oauth-authentication-testing (or accidentally mapped to a different worker).
 
 Run with: python3 tests/test_routing_consistency.py
 """
@@ -29,6 +32,23 @@ CONTRACTS = REPO_ROOT / "references" / "contracts.md"
 MASTER_ORCHESTRATOR = REPO_ROOT / ".claude" / "skills" / "master-orchestrator" / "SKILL.md"
 ATTACK_SURFACE_PLANNER = REPO_ROOT / ".claude" / "skills" / "attack-surface-planner" / "SKILL.md"
 API_AUTHZ_WORKER = REPO_ROOT / ".claude" / "skills" / "api-authorization-testing" / "SKILL.md"
+OAUTH_AUTH_WORKER = REPO_ROOT / ".claude" / "skills" / "oauth-authentication-testing" / "SKILL.md"
+
+# Paraphrase/typo variants that must NEVER silently resolve to a canonical
+# class -- only an exact string routes (see contracts.md's own "no match"
+# rule). None of these may ever appear as a key in the parsed routing table.
+NON_CANONICAL_OAUTH_PARAPHRASES = (
+    "OAUTH_REDIRECT_VALIDATION", "OAUTH_STATE_CHECK", "MFA_BYPASS",
+    "TOKEN_LEAK", "LOGIN_CSRF_TEST",
+)
+
+# Explicitly prohibited techniques (see oauth-authentication-testing's
+# "Explicit refusal boundary") -- must never be routed to ANY worker,
+# including this one, "merely to make them executable."
+PROHIBITED_TECHNIQUES = (
+    "LOGIN_BRUTE_FORCE", "CREDENTIAL_STUFFING", "PASSWORD_SPRAYING",
+    "MFA_BYPASS_DECEPTION", "SOCIAL_ENGINEERING",
+)
 
 # Matches exactly the data rows of contracts.md's routing table, e.g.:
 #   | `BOLA` | `api-authorization-testing` |
@@ -145,6 +165,110 @@ def run() -> int:
     check("api-authorization-testing/SKILL.md's declared class list exactly "
           "matches contracts.md's authorization classes (no drift either way)",
           skill9_tokens == authz_classes)
+
+    # -- Skill #11 (oauth-authentication-testing) routing amendment --
+    oauth_text = OAUTH_AUTH_WORKER.read_text()
+
+    # A. All 23 classes map to oauth-authentication-testing in contracts.md.
+    oauth_classes = {vc for vc, worker in routing_table.items()
+                      if worker == "oauth-authentication-testing"}
+    check("A. contracts.md: at least one canonical class is mapped to "
+          "oauth-authentication-testing",
+          len(oauth_classes) > 0)
+    check(f"A. contracts.md: exactly 23 canonical classes are mapped to "
+          f"oauth-authentication-testing (found {len(oauth_classes)})",
+          len(oauth_classes) == 23)
+    for vc in sorted(oauth_classes):
+        check(f"A. routing table: `{vc}` is mapped to oauth-authentication-testing",
+              routing_table[vc] == "oauth-authentication-testing")
+
+    # B. Master contains the matching Skill #11 routing/dispatch declaration.
+    for vc in sorted(oauth_classes):
+        check(f"B. master-orchestrator/SKILL.md Phase 8 routing recognizes `{vc}`",
+              vc in mo_tokens)
+    check("B. master-orchestrator/SKILL.md Phase 8 routing names "
+          "oauth-authentication-testing as the mapped worker",
+          "oauth-authentication-testing" in mo_routing_text)
+
+    # C. contracts and Master remain synchronized (superset check: every
+    # class mo_tokens claims to route to oauth-authentication-testing must
+    # actually be one of the 23 canonical classes -- no invented class name
+    # slipped into Master's routing prose).
+    mo_oauth_claimed = mo_tokens & (oauth_classes | set(NON_CANONICAL_OAUTH_PARAPHRASES)
+                                     | set(PROHIBITED_TECHNIQUES))
+    check("C. every OAuth/auth-shaped token master-orchestrator/SKILL.md's routing "
+          "text mentions that looks like it could route to oauth-authentication-testing "
+          "is one of the 23 canonical classes -- no paraphrase or prohibited-technique "
+          "name leaked into Master's routing prose",
+          mo_oauth_claimed == oauth_classes)
+
+    # C2. attack-surface-planner/SKILL.md's Skill #11 emission text must
+    # reference exactly the 23 canonical classes -- same subset-then-exact-
+    # match discipline already applied to its BOLA-family emission text
+    # above (asp_tokens/authz_classes), mirrored here for Skill #11.
+    asp_oauth_class_text = extract_after(asp_text, "the exact canonical values are:", ".")
+    check("C2. attack-surface-planner/SKILL.md: Skill #11 canonical-class-emission "
+          "text found",
+          bool(asp_oauth_class_text))
+
+    asp_oauth_tokens = set(BACKTICK_UPPER_TOKEN.findall(asp_oauth_class_text))
+    for token in sorted(asp_oauth_tokens):
+        check(f"C2. attack-surface-planner/SKILL.md Skill #11 class `{token}` is "
+              "canonical (present in contracts.md's routing table, mapped to "
+              "oauth-authentication-testing)",
+              routing_table.get(token) == "oauth-authentication-testing")
+    check("C2. attack-surface-planner/SKILL.md's Skill #11 emission text exactly "
+          "matches contracts.md's OAuth/authentication classes (no drift either way)",
+          asp_oauth_tokens == oauth_classes)
+
+    # D. No Skill #11 canonical class maps to Skill #9 (api-authorization-testing)
+    # or any worker other than oauth-authentication-testing.
+    check("D. Skill #11's canonical classes have zero overlap with Skill #9's "
+          "authorization-boundary classes",
+          oauth_classes.isdisjoint(authz_classes))
+    for vc in sorted(oauth_classes):
+        check(f"D. `{vc}` does not map to api-authorization-testing or any worker "
+              f"other than oauth-authentication-testing",
+              routing_table[vc] not in ("api-authorization-testing",)
+              and routing_table[vc] == "oauth-authentication-testing")
+
+    # E. BOLA/IDOR/BFLA classes remain mapped exactly as before -- unaffected
+    # by the Skill #11 addition (exact-set check, not just "still present").
+    EXPECTED_AUTHZ_CLASSES = {
+        "BOLA", "IDOR", "HORIZONTAL_AUTHORIZATION", "VERTICAL_AUTHORIZATION",
+        "CROSS_ACCOUNT_AUTHORIZATION", "CROSS_TENANT_AUTHORIZATION", "BFLA",
+        "OBJECT_OWNERSHIP_AUTHORIZATION", "ROLE_BOUNDARY_AUTHORIZATION",
+    }
+    check("E. api-authorization-testing's canonical class set is unchanged by the "
+          "Skill #11 routing amendment (exact set match, not merely 'still present')",
+          authz_classes == EXPECTED_AUTHZ_CLASSES)
+
+    # F. Unknown/paraphrased OAuth/auth classes are not guessed -- only exact
+    # canonical names route, ever.
+    for paraphrase in NON_CANONICAL_OAUTH_PARAPHRASES:
+        check(f"F. paraphrase/typo `{paraphrase}` is NOT a key in the routing table "
+              f"(never silently mapped to any worker)",
+              paraphrase not in routing_table)
+
+    # G. Prohibited techniques remain unrouted / fail closed -- never added
+    # to oauth-authentication-testing or any other worker's routing entry.
+    for prohibited in PROHIBITED_TECHNIQUES:
+        check(f"G. prohibited technique `{prohibited}` is NOT a key in the routing "
+              f"table (never routed to any worker, including "
+              f"oauth-authentication-testing)",
+              prohibited not in routing_table)
+
+    # oauth-authentication-testing/SKILL.md's own declared class list must
+    # match the table's OAuth/auth classes exactly -- same discipline as the
+    # skill9_tokens == authz_classes check above.
+    oauth_class_text = extract_after(oauth_text, "are exactly:", ".")
+    check("oauth-authentication-testing/SKILL.md: own canonical class list found",
+          bool(oauth_class_text))
+
+    oauth_tokens = set(BACKTICK_UPPER_TOKEN.findall(oauth_class_text))
+    check("oauth-authentication-testing/SKILL.md's declared class list exactly "
+          "matches contracts.md's OAuth/authentication classes (no drift either way)",
+          oauth_tokens == oauth_classes)
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

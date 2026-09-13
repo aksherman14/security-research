@@ -47,6 +47,116 @@ Orchestrator's Phase 8 delegation is an exact string match against that
 table, so a paraphrase (e.g. "insecure direct object reference" instead of
 `IDOR`) means the test silently never gets a worker.
 
+For OAuth/authentication/session-boundary categories owned by
+`oauth-authentication-testing` (Skill #11), the exact canonical values are:
+`OAUTH_REDIRECT_URI_VALIDATION`, `OAUTH_STATE_VALIDATION`,
+`OAUTH_NONCE_VALIDATION`, `OAUTH_CODE_BINDING`, `OAUTH_CODE_REPLAY`,
+`OAUTH_PKCE`, `OAUTH_TOKEN_LEAKAGE`, `OAUTH_TOKEN_AUDIENCE`,
+`OAUTH_TOKEN_CONFUSION`, `OAUTH_REFRESH_TOKEN_HANDLING`,
+`OAUTH_REVOCATION_CONSISTENCY`, `OAUTH_SCOPE_ENFORCEMENT`,
+`OAUTH_CONSENT_BOUNDARY`, `OAUTH_ACCOUNT_LINKING`, `OAUTH_CLIENT_CONFUSION`,
+`LOGIN_CSRF`, `SESSION_FIXATION`, `SESSION_INVALIDATION`,
+`PASSWORD_RESET_LOGIC`, `ACCOUNT_RECOVERY_LOGIC`, `MFA_FLOW_LOGIC`,
+`DEVICE_SESSION_PERSISTENCE`, and `CROSS_TENANT_TOKEN_REUSE`. Exactly like
+the authorization-boundary classes above, this is an exact string match
+against `contracts.md`'s routing table — never a paraphrase, and
+`oauth-authentication-testing`'s own `SKILL.md` refuses (fails closed on)
+anything that isn't one of these 23 strings verbatim, so a paraphrase here
+means the candidate silently never gets a worker there either. Note that
+`oauth-authentication-testing`'s Slice 1 is PLAN-only — emitting one of
+these classes only makes the candidate *routable*, exactly like any other
+`CANDIDATE` entry; it says nothing about whether that worker can currently
+execute it, and that distinction is not this document's concern (Master's
+Phase 8 routing text covers it).
+
+**Evidence required per Skill #11 class — never emit one merely because
+the target has a login page.** Each of the following requires its own
+specific supporting observation (from Technology Profiler's
+`technologies`/`basis` output, or other already-gathered evidence) before
+the matching candidate is identified; the general presence of
+authentication is not, by itself, evidence for any of them, and an absent
+observation means no candidate for that class, full stop:
+
+- An observed OAuth2/OIDC authorization-code flow, or an observed
+  redirect-based login handoff to/from the target, justifies considering
+  `OAUTH_REDIRECT_URI_VALIDATION`, `OAUTH_STATE_VALIDATION`,
+  `OAUTH_CODE_BINDING`, and `OAUTH_CODE_REPLAY` — only for the specific
+  flow actually observed.
+- An observed OIDC flow specifically (not bare OAuth2) justifies
+  considering `OAUTH_NONCE_VALIDATION`.
+- An observed public/native client (no confidential client secret usable —
+  e.g. a mobile app or SPA client) justifies considering `OAUTH_PKCE`.
+- An observed multi-client or multi-audience token-issuance pattern
+  justifies considering `OAUTH_TOKEN_AUDIENCE`, `OAUTH_TOKEN_CONFUSION`,
+  and `OAUTH_CLIENT_CONFUSION`.
+- An observed token response, bearer-token usage, or token-carrying
+  redirect/URL justifies considering `OAUTH_TOKEN_LEAKAGE` — **only** when
+  the hypothesis concerns leakage through the target's own OAuth/
+  authentication flow (a controlled redirect, response body, or
+  target-generated URL/query/fragment). Never use this class for generic
+  secret-hunting in source repositories, JavaScript bundles, public GitHub,
+  logs, CI/CD configuration, or exposed `.env` files — that belongs to a
+  future Public Exposure / Secret-Leak worker, not this category, and this
+  planner never invents that worker's job for it.
+- An observed refresh-token issuance justifies considering
+  `OAUTH_REFRESH_TOKEN_HANDLING`; an observed revocation/logout endpoint
+  tied to token invalidation justifies considering
+  `OAUTH_REVOCATION_CONSISTENCY`.
+- An observed scope-gated authorization model justifies considering
+  `OAUTH_SCOPE_ENFORCEMENT`; an observed consent screen/step justifies
+  considering `OAUTH_CONSENT_BOUNDARY`.
+- An observed "sign in with X" / social-login / account-linking flow
+  justifies considering `OAUTH_ACCOUNT_LINKING`.
+- An observed session mechanism (cookie, token, or hybrid) justifies
+  considering `LOGIN_CSRF` and `SESSION_FIXATION`; an observed explicit
+  logout/session-termination action justifies considering
+  `SESSION_INVALIDATION`; an observed "remember this device"/persistent-
+  session mechanism justifies considering `DEVICE_SESSION_PERSISTENCE` —
+  limited to that persistence behavior itself, never device fingerprinting,
+  tracking analysis, or privacy profiling.
+- An observed password-reset endpoint/flow justifies considering
+  `PASSWORD_RESET_LOGIC`; an observed distinct account-recovery flow (not
+  merely password reset) justifies considering `ACCOUNT_RECOVERY_LOGIC`.
+- An observed MFA enrollment/verification/removal flow justifies
+  considering `MFA_FLOW_LOGIC` — strictly the state-machine/sequencing/
+  authorization logic of that controlled flow, per
+  `oauth-authentication-testing/SKILL.md`'s "MFA_FLOW_LOGIC boundary." The
+  mere presence of MFA is never itself evidence for `MFA_FLOW_LOGIC`, and
+  never evidence for anything resembling MFA bypass — see "Prohibited
+  techniques" immediately below.
+- An observed multi-tenant/multi-organization architecture **combined
+  with** an observed token or session mechanism justifies considering
+  `CROSS_TENANT_TOKEN_REUSE` — the multi-tenant architecture alone,
+  without an observed token/session mechanism to reuse, is not sufficient
+  on its own.
+
+Never emit all (or most) of these 23 classes for a target merely because
+it has *some* login/authentication surface — each candidate stands on its
+own specific evidence, exactly like every other vulnerability class this
+document covers.
+
+**Provider neutrality.** Derive every Skill #11 candidate from the
+normalized flow/component characteristics above only — never from a named
+identity-provider or vendor (Google, Microsoft, Okta, Auth0, Cognito,
+GitHub, etc.). Two targets with identical observed OAuth flow
+characteristics get identical candidates regardless of which provider's
+branding or documentation happens to be visible; a recognized provider
+name unlocks no shortcut, and an unrecognized one blocks nothing.
+
+**Prohibited techniques — never emitted as a candidate, for any asset,
+under any evidence.** None of the following has a Phase 8 worker in this
+project, and none may ever be silently mapped to one —
+`oauth-authentication-testing` included: credential stuffing, password
+spraying, brute force (including anything you might otherwise label
+`LOGIN_BRUTE_FORCE`), lockout-inducing enumeration, phishing, social
+engineering, CAPTCHA bypass, and deceptive/coercive MFA bypass (including
+anything you might otherwise label `MFA_BYPASS_DECEPTION`). An observed
+login form, rate limit, CAPTCHA, or MFA step is technology-profiling
+information only — it is never itself justification for planning an
+attack against that control. If you find yourself about to identify one of
+these as a candidate, don't; note the observation in `warnings` instead
+and move on.
+
 Set `http_method` to the exact HTTP method (`GET|POST|PUT|PATCH|DELETE`)
 this specific candidate would use, when it's a specific request-level test;
 leave it `""` when the candidate isn't yet tied to one concrete request.

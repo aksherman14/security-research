@@ -83,8 +83,7 @@ contract new workers must follow.
 |---|---|
 | API authorization testing | added — `.claude/skills/api-authorization-testing/` |
 | GraphQL testing | not yet added |
-| OAuth testing | not yet added |
-| Authentication / session testing | not yet added |
+| OAuth / authentication / session testing | Slice 1 added (PLAN-only, zero network; not yet registered in `contracts.md`'s routing table) — `.claude/skills/oauth-authentication-testing/` |
 | IDOR / BOLA testing | not yet added |
 | Business-logic testing | not yet added |
 | WebSocket testing | not yet added |

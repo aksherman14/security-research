@@ -370,11 +370,28 @@ test:
   to — e.g. `BOLA`, `IDOR`, `HORIZONTAL_AUTHORIZATION`,
   `VERTICAL_AUTHORIZATION`, `CROSS_ACCOUNT_AUTHORIZATION`,
   `CROSS_TENANT_AUTHORIZATION`, `BFLA`, `OBJECT_OWNERSHIP_AUTHORIZATION`,
-  and `ROLE_BOUNDARY_AUTHORIZATION` all route to `api-authorization-testing`.
-  No match means no Phase 8 worker exists for that category yet — do not
-  guess a worker that seems "close enough" by name; report it explicitly
-  (e.g. leave it `NOT_RUN` with a note) instead of silently skipping or
-  misrouting it.
+  and `ROLE_BOUNDARY_AUTHORIZATION` all route to `api-authorization-testing`;
+  `OAUTH_REDIRECT_URI_VALIDATION`, `OAUTH_STATE_VALIDATION`,
+  `OAUTH_NONCE_VALIDATION`, `OAUTH_CODE_BINDING`, `OAUTH_CODE_REPLAY`,
+  `OAUTH_PKCE`, `OAUTH_TOKEN_LEAKAGE`, `OAUTH_TOKEN_AUDIENCE`,
+  `OAUTH_TOKEN_CONFUSION`, `OAUTH_REFRESH_TOKEN_HANDLING`,
+  `OAUTH_REVOCATION_CONSISTENCY`, `OAUTH_SCOPE_ENFORCEMENT`,
+  `OAUTH_CONSENT_BOUNDARY`, `OAUTH_ACCOUNT_LINKING`, `OAUTH_CLIENT_CONFUSION`,
+  `LOGIN_CSRF`, `SESSION_FIXATION`, `SESSION_INVALIDATION`,
+  `PASSWORD_RESET_LOGIC`, `ACCOUNT_RECOVERY_LOGIC`, `MFA_FLOW_LOGIC`,
+  `DEVICE_SESSION_PERSISTENCE`, and `CROSS_TENANT_TOKEN_REUSE` all route to
+  `oauth-authentication-testing`. No match means no Phase 8 worker exists
+  for that category yet — do not guess a worker that seems "close enough"
+  by name; report it explicitly (e.g. leave it `NOT_RUN` with a note)
+  instead of silently skipping or misrouting it. A routing match is only a
+  delegation target, never a claim about what that worker can currently
+  do: `oauth-authentication-testing`'s Slice 1 is PLAN-only (zero network,
+  zero account/session/token mutation); any attempted live `EXECUTE`
+  delegation is blocked by that worker's own preflight, exactly like every
+  other worker's independent eligibility re-verification (invariant #16) —
+  Master never bypasses or reinterprets that capability limit on its
+  behalf, the same way Phase 6's `test-environment-builder` PLAN/EXECUTE
+  split (above) is never worked around either.
 - Re-verify `scope_status == ALLOW` and `rule_permission_status ==
   PERMITTED` immediately before running it — don't rely on a check from
   several phases ago. If there's genuine reason to doubt the verdict still

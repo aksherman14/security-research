@@ -411,6 +411,36 @@ Authorization-boundary categories, routed to `api-authorization-testing`:
 - `OBJECT_OWNERSHIP_AUTHORIZATION`
 - `ROLE_BOUNDARY_AUTHORIZATION`
 
+OAuth/OIDC/authentication/session-boundary categories, routed to
+`oauth-authentication-testing` (this worker's Slice 1 is PLAN-only — a
+routing entry here means Master may *delegate* a `PLANNED` test of one of
+these classes to this worker, not that the worker can currently execute
+one; see that worker's own `SKILL.md` for its Slice 1 capability limit):
+
+- `OAUTH_REDIRECT_URI_VALIDATION`
+- `OAUTH_STATE_VALIDATION`
+- `OAUTH_NONCE_VALIDATION`
+- `OAUTH_CODE_BINDING`
+- `OAUTH_CODE_REPLAY`
+- `OAUTH_PKCE`
+- `OAUTH_TOKEN_LEAKAGE`
+- `OAUTH_TOKEN_AUDIENCE`
+- `OAUTH_TOKEN_CONFUSION`
+- `OAUTH_REFRESH_TOKEN_HANDLING`
+- `OAUTH_REVOCATION_CONSISTENCY`
+- `OAUTH_SCOPE_ENFORCEMENT`
+- `OAUTH_CONSENT_BOUNDARY`
+- `OAUTH_ACCOUNT_LINKING`
+- `OAUTH_CLIENT_CONFUSION`
+- `LOGIN_CSRF`
+- `SESSION_FIXATION`
+- `SESSION_INVALIDATION`
+- `PASSWORD_RESET_LOGIC`
+- `ACCOUNT_RECOVERY_LOGIC`
+- `MFA_FLOW_LOGIC`
+- `DEVICE_SESSION_PERSISTENCE`
+- `CROSS_TENANT_TOKEN_REUSE`
+
 | `vulnerability_class` (exact string) | Phase 8 worker |
 |---|---|
 | `BOLA` | `api-authorization-testing` |
@@ -422,6 +452,29 @@ Authorization-boundary categories, routed to `api-authorization-testing`:
 | `BFLA` | `api-authorization-testing` |
 | `OBJECT_OWNERSHIP_AUTHORIZATION` | `api-authorization-testing` |
 | `ROLE_BOUNDARY_AUTHORIZATION` | `api-authorization-testing` |
+| `OAUTH_REDIRECT_URI_VALIDATION` | `oauth-authentication-testing` |
+| `OAUTH_STATE_VALIDATION` | `oauth-authentication-testing` |
+| `OAUTH_NONCE_VALIDATION` | `oauth-authentication-testing` |
+| `OAUTH_CODE_BINDING` | `oauth-authentication-testing` |
+| `OAUTH_CODE_REPLAY` | `oauth-authentication-testing` |
+| `OAUTH_PKCE` | `oauth-authentication-testing` |
+| `OAUTH_TOKEN_LEAKAGE` | `oauth-authentication-testing` |
+| `OAUTH_TOKEN_AUDIENCE` | `oauth-authentication-testing` |
+| `OAUTH_TOKEN_CONFUSION` | `oauth-authentication-testing` |
+| `OAUTH_REFRESH_TOKEN_HANDLING` | `oauth-authentication-testing` |
+| `OAUTH_REVOCATION_CONSISTENCY` | `oauth-authentication-testing` |
+| `OAUTH_SCOPE_ENFORCEMENT` | `oauth-authentication-testing` |
+| `OAUTH_CONSENT_BOUNDARY` | `oauth-authentication-testing` |
+| `OAUTH_ACCOUNT_LINKING` | `oauth-authentication-testing` |
+| `OAUTH_CLIENT_CONFUSION` | `oauth-authentication-testing` |
+| `LOGIN_CSRF` | `oauth-authentication-testing` |
+| `SESSION_FIXATION` | `oauth-authentication-testing` |
+| `SESSION_INVALIDATION` | `oauth-authentication-testing` |
+| `PASSWORD_RESET_LOGIC` | `oauth-authentication-testing` |
+| `ACCOUNT_RECOVERY_LOGIC` | `oauth-authentication-testing` |
+| `MFA_FLOW_LOGIC` | `oauth-authentication-testing` |
+| `DEVICE_SESSION_PERSISTENCE` | `oauth-authentication-testing` |
+| `CROSS_TENANT_TOKEN_REUSE` | `oauth-authentication-testing` |
 
 This table is the single source of truth for Phase 8 delegation and is
 meant to grow: a new worker added per `workers/README.md` adds its own
