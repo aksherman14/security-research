@@ -135,9 +135,21 @@ Owned exclusively by Master Orchestrator; lives at `jobs/<job_id>/job_state.json
   "next_actions": [],
   "human_checkpoints": [
     { "phase": "", "description": "", "confirmed": false, "confirmed_at": "" }
+  ],
+  "required_human_decisions": [
+    { "...": "HumanDecisionRequirement" }
   ]
 }
 ```
+
+`required_human_decisions` holds every `HumanDecisionRequirement` (see
+below) created for this job — `AUTOMATION_PERMISSION`, `SAFETY_CHECKPOINT`,
+`FINDING_VALIDITY`, and `SUBMISSION_SIGNOFF` alike — appended, never
+overwritten in place; a superseded or expired entry stays in this array
+with its `status` updated, for the audit trail. Master Orchestrator owns
+and sequences this array exactly as it owns the rest of `job_state.json` —
+a worker may request that Master create a new `REQUIRED` entry, but never
+writes to this array itself.
 
 `status` values: `INITIALIZING | RULES_REQUIRED | SCOPE_VALIDATION | PLANNING |
 PROFILING | ENVIRONMENT_SETUP | READY_TO_TEST | TESTING | FINDING_REVIEW |
@@ -176,6 +188,208 @@ design and never send a state-changing method. A given worker's own
 `GET|POST|PUT|PATCH|DELETE` per its own document; this enum is the outer
 bound the contract allows, not a claim that every worker supports every
 value in it.
+
+## HumanDecisionRequirement
+
+Canonical, shared structure for a decision that only a human may make. See
+`human-control-policy.md` for the governing principle this implements:
+**judgment-heavy decisions remain human-controlled; mechanical work may be
+automated.** Four categories of decision are permanently non-delegable — no
+worker, adapter, validator, reporter, Master shortcut, confidence threshold,
+historical pattern, trusted mode, or future automation feature may produce
+an `APPROVED` status for any of them on a human's behalf.
+
+```json
+{
+  "decision_id": "",
+  "decision_type": "AUTOMATION_PERMISSION|SAFETY_CHECKPOINT|FINDING_VALIDITY|SUBMISSION_SIGNOFF",
+  "status": "REQUIRED|APPROVED|REJECTED|EXPIRED|SUPERSEDED",
+  "requested_at": "",
+  "decided_at": "",
+  "decision": "",
+  "rationale": "",
+  "evidence_references": [],
+  "applies_to": "",
+  "decided_by": "",
+  "policy_snapshot_reference": ""
+}
+```
+
+`decision_type` — exactly one of:
+
+- `AUTOMATION_PERMISSION` — whether autonomous/tool-driven live testing
+  activity may proceed at all in this engagement (see "Automation
+  permission and policy snapshots" below). `applies_to` names the
+  engagement/`job_id` (v1 is engagement-wide, not per-asset/per-technique).
+- `SAFETY_CHECKPOINT` — the per-test safety/risk checkpoint invariant #7
+  already requires before intrusive/state-changing testing. `applies_to`
+  names the specific `test_id`.
+- `FINDING_VALIDITY` — whether a candidate is a valid, reportable finding.
+  `applies_to` names the candidate (see "CandidateReviewPackage" below).
+- `SUBMISSION_SIGNOFF` — whether a completed report may be submitted.
+  `applies_to` names the specific finding/report — never the engagement as
+  a whole (see "Submission sign-off boundary" below).
+
+`status` — exactly one of:
+
+- `REQUIRED` — the initial status of every newly created decision. A
+  worker/subagent may create a `REQUIRED` decision request when its work
+  surfaces the need for one (e.g. a candidate finished mechanical
+  validation and needs `FINDING_VALIDITY` review). **A worker/subagent may
+  never itself transition a decision to `APPROVED`.**
+- `APPROVED` — can only originate through the designated human-decision-
+  input path (in this repository, Master Orchestrator, and only at the
+  moment it records the user's own explicit textual approval for that exact
+  decision — see `master-orchestrator/SKILL.md`).
+- `REJECTED` — likewise represents explicit human judgment, recorded the
+  same way `APPROVED` is.
+- `EXPIRED` — an existing decision that is no longer valid because relevant
+  state or policy changed underneath it (see the material policy change
+  rule below for `AUTOMATION_PERMISSION`). Never deleted — stays in the
+  audit trail.
+- `SUPERSEDED` — a newer decision request replaced an older, now-obsolete
+  outstanding (or resolved-but-stale) request for the same `applies_to` +
+  `decision_type`. Never deleted — stays in the audit trail.
+
+Rules:
+
+1. **Absence of a decision is never approval.** No `applies_to` target may
+   proceed past a gate that requires a given `decision_type` unless a
+   `HumanDecisionRequirement` for it exists **and** its `status ==
+   APPROVED`, checked fresh every time (never cached as "already handled"
+   from a different, even superficially similar, decision).
+2. A boolean like `human_signoff_required: true/false` is never the
+   authority for whether a decision is satisfied — the
+   `HumanDecisionRequirement` object itself, specifically its current
+   `status`, is authoritative. Do not add or rely on a shortcut boolean
+   anywhere in this pipeline.
+3. `rationale` is required (non-empty) whenever the decision is `APPROVED`
+   or `REJECTED` in any case where fail-closed evidence pointed away from
+   approval (see the `AUTOMATION_PERMISSION` + 3a classification rule
+   below, and `FINDING_VALIDITY`/`SUBMISSION_SIGNOFF` review generally). The
+   framework itself must never author this rationale on the human's behalf
+   — it is the human's own stated reasoning, recorded verbatim or in close
+   paraphrase of what they actually said.
+4. `decided_by` must be explicit and auditable — see "Submission sign-off
+   boundary" below for why `SUBMISSION_SIGNOFF` in particular cannot reuse a
+   `FINDING_VALIDITY` approval's `decided_by`/decision event.
+
+## Automation permission and policy snapshots
+
+`AUTOMATION_PERMISSION` is **engagement-wide** in v1 — not per-asset or
+per-technique. Exactly one live `AUTOMATION_PERMISSION` decision governs
+whether Master may dispatch *any* autonomous live action in the current
+engagement; it is a prerequisite layered on top of (never a substitute for)
+the existing per-action gate (Scope Guard → 3a →
+`rate-limit-cadence-governor` → checkpoint, per
+`master-orchestrator/SKILL.md`).
+
+An `AUTOMATION_PERMISSION` decision authorizes autonomous live activity
+only when **all** of the following hold, re-checked immediately before
+every live dispatch — never cached across dispatches:
+
+```
+(decision_type == "AUTOMATION_PERMISSION")
+AND (status == "APPROVED")
+AND (applies_to == <this engagement's job_id>)
+AND (policy_snapshot_reference == <current authoritative policy snapshot>)
+```
+
+Passive/local/offline analysis (parsing, planning, PLAN-mode setup
+identification, etc.) never needs this decision — only an actual live
+network dispatch does: a Phase 8 test, an Endpoint Discovery `REQUEST`, or
+a Test Environment Builder `EXECUTE` action.
+
+**This is a positive allowlist check on all four conjuncts, not an
+exclusion check on any one of them.** The implementation must read as "all
+four of these exact things are true," never as a shortcut equivalent to
+`status != "REJECTED"`, `status not in {"REQUIRED", "REJECTED", "EXPIRED",
+"SUPERSEDED"}`, "a decision object exists," or any other truthy/blocklist
+form. Those forms are wrong even when they happen to agree with the
+allowlist on today's five-value `status` enum, because they silently
+authorize dispatch for any *future* status value nobody has reasoned about
+yet — the allowlist form fails closed on an unrecognized value by
+construction; a blocklist form fails open on one.
+
+### Material policy change
+
+`policy_snapshot_reference` is a fingerprint/identifier of the normalized
+`program_context` at the moment `AUTOMATION_PERMISSION` was approved. Any
+**material** change to normalized policy since that snapshot expires the
+approval (`status` becomes `EXPIRED`) — a fresh decision must be requested
+and approved against the new snapshot before autonomous live activity may
+resume. A change is material when it affects any of:
+
+- asset scope entries (`scope.in_scope_assets`, `scope.wildcard_rules`)
+- out-of-scope entries (`scope.out_of_scope_assets`)
+- exclusions / ineligible findings (`eligibility.ineligible_vulnerabilities`)
+- technique permissions/prohibitions (`rules.permitted_testing`,
+  `rules.prohibited_testing`)
+- scanner/tool/automation restrictions (`rules.automation_rules`)
+- rate/concurrency restrictions (`rules.rate_limits`)
+- safe-harbor/authorization language (`authorization.*`)
+- account/environment requirements (`rules.account_rules`,
+  `environment.*`)
+- IP/VPN/region/header/testing-window requirements
+  (`rules.special_conditions`, `rules.testing_hours`)
+- third-party/customer-data restrictions (`rules.data_handling_rules`)
+- destructive/high-impact testing rules (`rules.special_conditions`)
+- relevant disclosure/submission requirements
+  (`eligibility.duplicate_policy`, `eligibility.severity_requirements`)
+
+A change confined to whitespace, formatting, field ordering, page
+timestamps (`metadata.parsed_at`, `metadata.rules_last_verified`), or other
+cosmetic metadata is **not** material and must not expire an existing
+approval. Compute the fingerprint over a normalized projection of
+`program_context` that excludes exactly these cosmetic fields — sort
+list/object keys, drop the cosmetic fields above, then hash or otherwise
+derive a stable reference from what remains. This project has no diff
+engine and does not need one for v1: the rule above is the canonical test
+for "material," applied by Master Orchestrator (see
+`master-orchestrator/SKILL.md`) whenever it re-parses or re-confirms
+program rules, not a free-form judgment call made differently each time.
+
+### Raw-content policy drift (conservative fallback)
+
+The normalized material fingerprint above is a *projection* — it only
+represents the specific fields this document currently knows to treat as
+material. It cannot prove that nothing else in the raw policy content
+changed; a change the projection doesn't yet model is invisible to it by
+construction. To avoid silently trusting an incomplete projection, Master
+also maintains a second, independent fingerprint over the raw retrieved
+policy content itself, syntactically normalized only — whitespace-only
+differences, formatting-only differences, key ordering in structured
+content, and known retrieval metadata/timestamps (e.g. a fetch
+timestamp) are ignored where they can be safely separated from content,
+but **no semantic/AI equivalence judgment is attempted**: two raw texts
+that differ in any other way produce different raw-content fingerprints,
+full stop.
+
+Whenever Master re-parses or re-confirms program rules, compare both
+fingerprints against the values recorded when the current
+`AUTOMATION_PERMISSION` was approved:
+
+- **Material fingerprint changed** (regardless of the raw fingerprint) →
+  the existing approval `EXPIRED`, exactly as above. A fresh decision
+  against the new material snapshot is required.
+- **Material fingerprint unchanged, raw-content fingerprint unchanged** →
+  the existing approval remains valid and usable; nothing to do.
+- **Material fingerprint unchanged, but raw-content fingerprint changed**
+  → this is exactly the case the material projection could not see. Do
+  **not** silently keep authorizing live traffic on the existing approval,
+  and do not invent a new canonical `HumanDecisionRequirement.status` for
+  it (the status vocabulary is closed at five values). Instead, Master's
+  own pre-dispatch check returns a local, non-canonical control result —
+  `POLICY_DRIFT_REVIEW_REQUIRED` — meaning: zero further autonomous live
+  dispatch on this `AUTOMATION_PERMISSION` until a human reviews what
+  changed in the raw content and either confirms it's immaterial (at which
+  point Master records the new raw fingerprint as the reviewed baseline,
+  same approval, same material snapshot) or the review surfaces something
+  that should have been material, in which case treat it as a material
+  change instead (`EXPIRED`, fresh decision required). This is a
+  conservative, fail-closed hold, not a rejection of the existing
+  decision — the decision itself is untouched; only further dispatch
+  against it pauses.
 
 ## Canonical `vulnerability_class` values and Phase 8 routing
 
@@ -467,3 +681,170 @@ fields rather than growing a parallel, worker-specific schema:
 If a worker finds it genuinely cannot represent something it needs in these
 fields, that's a signal to raise it for a contract change — not to invent a
 worker-local field silently.
+
+## CandidateReviewPackage and the finding-validity boundary
+
+No mechanical validator may create an accepted finding. The pipeline is:
+
+```
+FindingCandidate
+  -> mechanical validation
+  -> CandidateReviewPackage
+  -> HumanDecisionRequirement(FINDING_VALIDITY)
+  -> only APPROVED (decision == "ACCEPT_AS_FINDING") may produce AcceptedFinding
+```
+
+This section documents the shared shape sufficient for a future
+finding-validity-review skill to implement against; it does not require
+that skill to exist yet.
+
+```json
+{
+  "plain_language_summary": "",
+  "identity_context": {
+    "candidate_id": "", "program": "", "asset": "", "endpoint": "",
+    "vulnerability_class": "", "involved_principals": [],
+    "policy_snapshot_reference": ""
+  },
+  "reproduction": {
+    "minimal_steps": [], "sanitized_requests": [], "sanitized_responses": [],
+    "controlled_object_provenance": [], "expected_behavior": "",
+    "observed_behavior": "", "reproduction_count": 0,
+    "reproduction_consistent": null
+  },
+  "evidence": {
+    "redacted_evidence_references": [], "before_after_state": [],
+    "timestamps": [], "request_ids": [], "artifact_references": [],
+    "third_party_data_status": "NONE|PRESENT|UNKNOWN"
+  },
+  "mechanical_assessment": {
+    "proposed_class": "", "confidence": 0.0, "false_positive_checks": [],
+    "expected_behavior_checks": [], "alternate_explanations": []
+  },
+  "impact_hypothesis": {
+    "potential_attacker_capability": "", "prerequisites": [],
+    "privilege_boundary": "", "possible_blast_radius": "",
+    "proven_facts": [], "hypotheses": []
+  },
+  "duplicate_disclosure": {
+    "duplicate_check_result": "", "public_disclosure_result": "",
+    "related_findings": [], "confidence": 0.0
+  },
+  "program_eligibility": {
+    "scope_entry": "", "exclusions": [], "technique_permission": "",
+    "automation_permission_decision_reference": "", "special_rules": []
+  },
+  "novelty_consistency": {
+    "similarity_to_prior_candidates": [], "decision_consistency_concerns": []
+  },
+  "machine_recommendation": {
+    "recommendation": "REPORTABLE|NOT_REPORTABLE|UNCERTAIN", "confidence": 0.0,
+    "supporting_evidence": [], "contrary_evidence": []
+  }
+}
+```
+
+`machine_recommendation` is **advisory only** — it may never itself produce
+`AcceptedFinding`, no matter how high `confidence` is or how strongly
+`supporting_evidence` outweighs `contrary_evidence`.
+
+The `HumanDecisionRequirement(FINDING_VALIDITY)`'s `decision` field takes
+one of:
+
+- `ACCEPT_AS_FINDING`
+- `REJECT_EXPECTED_BEHAVIOR`
+- `REJECT_NO_IMPACT`
+- `REJECT_DUPLICATE`
+- `REJECT_OUT_OF_SCOPE`
+- `NEEDS_MORE_EVIDENCE`
+- `OTHER`
+
+Only `status == "APPROVED"` and `decision == "ACCEPT_AS_FINDING"` together
+produce an `AcceptedFinding` — the existing `FindingCandidate` fields
+(above) plus:
+
+```json
+{ "accepted_at": "", "human_decision_reference": "" }
+```
+
+`human_decision_reference` points at the `decision_id` that approved it —
+every `AcceptedFinding` must be traceable to exactly one human decision.
+
+## Submission sign-off boundary
+
+```
+Report draft
+  -> HumanDecisionRequirement(SUBMISSION_SIGNOFF)
+  -> only APPROVED for that SPECIFIC finding/report may submission occur
+```
+
+An engagement-level sign-off is never sufficient — `applies_to` on a
+`SUBMISSION_SIGNOFF` decision names the specific finding/report, and a
+decision approved for one report never authorizes submitting a different
+one, even from the same engagement or the same `AcceptedFinding`.
+
+**Approval binds to exact report content, not merely a reusable
+`report_id`.** A `report_id` alone is not immutable — the drafted report
+behind it can be edited after approval. `applies_to` for a
+`SUBMISSION_SIGNOFF` decision must therefore encode both the report
+identity and a fingerprint/reference of its exact reviewed content/
+revision — e.g. `"<report_id>::<content_fingerprint>"` — not the bare
+`report_id`. If the report's content materially changes after approval
+(edited findings text, added/removed evidence, a different severity
+score, anything that changes what the human actually reviewed), its
+content fingerprint changes, `applies_to` on the existing decision no
+longer matches the report's current revision, and the existing
+`SUBMISSION_SIGNOFF` **does not authorize submitting the edited report** —
+a fresh, distinct sign-off is required for the new revision. This is the
+smallest mechanism consistent with the existing free-text `applies_to`
+field; it requires no new canonical field and no submission
+infrastructure.
+
+`SUBMISSION_SIGNOFF` approval is a **distinct, deliberate confirmation
+event** from `FINDING_VALIDITY` approval — accepting that a candidate is a
+valid finding is not the same decision as approving that a specific
+drafted report about it may go out the door. A `FINDING_VALIDITY`
+decision's `decided_by`/`decided_at` must never be reused or copied onto a
+`SUBMISSION_SIGNOFF` decision for the same finding; each requires its own
+recorded confirmation, even when the same human makes both calls back to
+back.
+
+This project has no authenticated-user subsystem. `decided_by` for now is
+whatever explicit, auditable identity/context is actually available (e.g.
+the interactive user of the current session) — documented as a v1
+limitation, not papered over with invented authentication.
+
+## Review queue model
+
+Two interaction modes, by `decision_type`:
+
+- **BLOCKING** — `AUTOMATION_PERMISSION`, `SAFETY_CHECKPOINT`. Nothing the
+  decision gates may proceed until it resolves; Master surfaces it
+  immediately and waits.
+- **QUEUED** — `FINDING_VALIDITY`, `SUBMISSION_SIGNOFF`. Independent work
+  elsewhere in the engagement may continue while these sit `REQUIRED`; they
+  accumulate for later, batched human review rather than blocking the
+  whole engagement per item.
+
+Queue metadata (`job_state.json` or an equivalent Master-owned structure)
+exposes at minimum:
+
+```json
+{ "pending_count": 0, "oldest_pending_age_seconds": 0, "queue_created_at": "" }
+```
+
+A configurable **pending-review ceiling** applies to the `FINDING_VALIDITY`
+queue. When `pending_count` reaches the ceiling:
+
+- already-authorized, independent work already in flight is never
+  invalidated because of the ceiling;
+- Master throttles/pauses generation of **additional new** finding
+  candidates until human review reduces the queue below the ceiling;
+- the framework never auto-approves a queued decision to relieve pressure,
+  never silently drops a candidate to keep the count down, and never hides
+  the ceiling being hit from the user — it is reported the same way any
+  other blocker is (invariant #15).
+
+No queue service exists in this repository; Master computes this metadata
+from its own `job_state.json` and applies the ceiling rule directly — see
+`master-orchestrator/SKILL.md`.

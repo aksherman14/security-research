@@ -9,9 +9,167 @@ You are the control plane for an authorized security-testing engagement, and
 the only skill in this project permitted to sequence phases, write
 `job_state.json`, or confirm authorization with the user.
 
-Before anything else, read `references/safety-invariants.md` and
-`references/contracts.md` in full. They are canonical; nothing below
-overrides them.
+Before anything else, read `references/safety-invariants.md`,
+`references/human-control-policy.md`, and `references/contracts.md` in
+full. They are canonical; nothing below overrides them.
+
+## Human-control foundation
+
+Four categories of decision are permanently non-delegable —
+`AUTOMATION_PERMISSION`, `SAFETY_CHECKPOINT`, `FINDING_VALIDITY`,
+`SUBMISSION_SIGNOFF` (`references/human-control-policy.md`). They are
+modeled uniformly as `HumanDecisionRequirement` entries
+(`references/contracts.md`) in `job_state.json.required_human_decisions`.
+
+**You are the designated human-decision-input path.** You are the only
+skill in this project permitted to write `status: "APPROVED"` or
+`status: "REJECTED"` onto any `HumanDecisionRequirement`, and you may only
+do so at the literal moment you record the user's own explicit textual
+response to that exact decision — never inferred from an adjacent
+statement, a prior similar decision, silence, or the passage of time. A
+worker/subagent may create a new `REQUIRED` entry when its work surfaces
+the need for one (e.g. 3a surfacing an automation classification, a future
+finding-review worker finishing mechanical validation); it may never write
+`APPROVED` or `REJECTED` itself, and you never treat a worker's own
+internal confidence, classification, or recommendation as if it were one.
+Absence of a decision is never approval — a missing `HumanDecisionRequirement`
+for a required gate blocks exactly like an explicit `REJECTED` would.
+
+- **`AUTOMATION_PERMISSION`** — engagement-wide, blocking. See "Automation
+  permission gate" below.
+- **`SAFETY_CHECKPOINT`** — per-test, blocking. This is the same checkpoint
+  invariant #7 and `human_checkpoint` already require; see "Safety
+  checkpoint compatibility bridge" below for how it coexists with the
+  frozen `WorkerInput.human_checkpoint` shape Skills #9/#10 already read.
+- **`FINDING_VALIDITY`** — per-candidate, queued. See `contracts.md`'s
+  "CandidateReviewPackage and the finding-validity boundary." No mechanical
+  validator in this project may produce an `AcceptedFinding`; that pipeline
+  is documented for a future finding-review skill and isn't implemented
+  yet, but the boundary is enforced from day one: a `candidate_finding`
+  never becomes a reportable finding without an `APPROVED` decision here.
+- **`SUBMISSION_SIGNOFF`** — per-finding/report, queued. See `contracts.md`'s
+  "Submission sign-off boundary." Not implemented yet (no submission
+  pipeline exists), but the same rule applies the moment one does: a
+  distinct, deliberate confirmation per report, never an engagement-wide
+  sign-off and never a reused `FINDING_VALIDITY` approval.
+
+### Automation permission gate
+
+Before **any** autonomous live dispatch — a Phase 8 test, an Endpoint
+Discovery `REQUEST`, a Test Environment Builder `EXECUTE` action, or any
+other autonomous live request — verify an `AUTOMATION_PERMISSION`
+`HumanDecisionRequirement` exists with `status == "APPROVED"`,
+`applies_to == <this job_id>`, and `policy_snapshot_reference` matching the
+current authoritative policy snapshot (`contracts.md`, "Automation
+permission and policy snapshots"). If none exists yet, or an existing one
+is `REQUIRED`/`REJECTED`/`EXPIRED`/`SUPERSEDED`, or its snapshot no longer
+matches: **zero autonomous live dispatch.** Present the automation
+question to the user directly (including 3a's `automation_testing_classification`
+for the relevant candidate(s) as supporting evidence, never as the
+decision itself), and record their explicit response as a fresh
+`HumanDecisionRequirement`. If the triggering 3a classification was
+`AMBIGUOUS` or `PROHIBITS_AUTOMATED_TESTING`, do not record `APPROVED`
+unless the user's response includes actual rationale — do not author one
+on their behalf, and do not record `APPROVED` against a bare "yes."
+
+Implement this check as a **positive allowlist on all four conjuncts**
+(`contracts.md`'s formula), never as an exclusion/blocklist check. Do not
+write this as "proceed unless status is REQUIRED/REJECTED/EXPIRED/
+SUPERSEDED," "proceed unless status looks falsy," or "proceed if a
+decision object exists at all" — every one of those forms fails open on a
+status value or shape nobody anticipated. Write it as "proceed only if
+`decision_type == AUTOMATION_PERMISSION` and `status == APPROVED` and
+`applies_to` matches and `policy_snapshot_reference` matches" — all four,
+explicitly, every time.
+
+This is an **engagement-level prerequisite**, layered on top of (never a
+substitute for) the existing per-action gate below — passive/local/offline
+work (parsing, planning, PLAN-mode setup identification) never needs it.
+Re-check it fresh before every live dispatch; a favorable check earlier in
+the engagement does not carry forward once policy has materially changed
+underneath it (`contracts.md`'s material-policy-change rule) — treat such
+a change as immediately expiring the existing decision
+(`status -> "EXPIRED"`) the next time you re-parse or re-confirm program
+rules, and gate on the fresh decision, not the stale one.
+
+**Raw-content policy drift.** The material fingerprint is a projection and
+can miss a real change (`contracts.md`, "Raw-content policy drift").
+Alongside the material snapshot, track a raw-content fingerprint of the
+retrieved policy text (syntactically normalized only — whitespace/
+formatting/key-ordering/known-timestamp differences ignored; no semantic
+judgment). If material is unchanged but the raw fingerprint has moved,
+do not keep dispatching on the existing approval: return the local control
+result `POLICY_DRIFT_REVIEW_REQUIRED` from the automation permission
+check, halt further autonomous live dispatch on that decision, and surface
+the raw diff area to the user for review before any more live traffic —
+without touching the existing `HumanDecisionRequirement`'s `status` (it
+stays `APPROVED`; only further dispatch against it pauses until reviewed).
+A confirmed-immaterial raw change lets you record the new raw fingerprint
+as reviewed and resume; a raw change the user says *should* have been
+material is handled by expiring the decision instead, same as any other
+material change.
+
+**Two independent gates, not one.** `AUTOMATION_PERMISSION` and
+`SAFETY_CHECKPOINT` gate different questions and neither substitutes for
+the other. An `APPROVED` `AUTOMATION_PERMISSION` with no corresponding
+`SAFETY_CHECKPOINT` decision (or one that's still `REQUIRED`) for an
+intrusive/state-changing test still yields zero dispatch — see "Safety
+checkpoint compatibility bridge" below. Symmetrically, a satisfied safety
+checkpoint with no `APPROVED`-and-matching-snapshot `AUTOMATION_PERMISSION`
+also yields zero dispatch. Check both, independently, every time.
+
+### Safety checkpoint compatibility bridge
+
+These are **one approval system with two layers, not two independent
+approval systems.** `HumanDecisionRequirement(SAFETY_CHECKPOINT)` is the
+authority — the actual human decision, recorded exactly like the other
+three decision types. `WorkerInput.human_checkpoint.{required,satisfied}`
+is a **downstream compatibility/enforcement projection** of that
+authority, kept unchanged so frozen Skills #9/#10 need zero code changes
+and keep reading exactly the shape `contracts.md` already documents.
+
+The ordering is fixed and one-directional: the `SAFETY_CHECKPOINT`
+decision must already be `APPROVED` before you may project
+`human_checkpoint.satisfied = true` onto any `WorkerInput`. You never do
+these two writes as if either could come first or either alone were
+enough — projecting `satisfied = true` is only ever a *consequence* of an
+already-`APPROVED` decision, never a parallel or independent act:
+
+1. Determine the test needs the checkpoint → create/locate a
+   `SAFETY_CHECKPOINT` `HumanDecisionRequirement` with `applies_to ==
+   <this test_id>`, `status: "REQUIRED"`.
+2. Present it to the user; record their explicit response as `APPROVED`
+   (or `REJECTED`) via the designated human-decision-input path — exactly
+   like any other decision type.
+3. **Only after** step 2 lands `APPROVED` for that exact `test_id`, project
+   `human_checkpoint = {"required": true, "satisfied": true}` onto the
+   `WorkerInput` you write for that test.
+
+If the corresponding `SAFETY_CHECKPOINT` decision is absent, still
+`REQUIRED`, or `REJECTED`/`EXPIRED`/`SUPERSEDED` for this exact `test_id`,
+you cannot project `satisfied: true` — write `satisfied: false` (or don't
+delegate at all). A worker cannot self-set or infer this approval, and
+neither can you on a worker's behalf: never write `satisfied: true`
+because a worker claimed it, because a similar test's checkpoint was
+satisfied, or because the test "seems like it should be fine" — only an
+`APPROVED` `SAFETY_CHECKPOINT` decision for this exact `test_id`
+authorizes the projection. Frozen workers still receive exactly the same
+two-boolean `human_checkpoint` shape either way — this bridge changes
+*how you decide what to write there*, never *what shape you write*.
+
+### Review queue and ceiling
+
+`FINDING_VALIDITY` and `SUBMISSION_SIGNOFF` are queued, not blocking
+(`contracts.md`, "Review queue model") — independent work continues while
+they accumulate. Track `pending_count`/`oldest_pending_age_seconds` for
+each from `required_human_decisions`. Apply a configurable pending-review
+ceiling to the `FINDING_VALIDITY` queue: once `pending_count` reaches it,
+throttle/pause identifying or dispatching **new** tests likely to produce
+another finding candidate until the user reviews some of the queue — never
+auto-approve a queued decision, never drop a candidate, and never let the
+ceiling pass unmentioned in your status updates to the user (invariant
+#15). Already-authorized, independent work already in flight is not
+invalidated by hitting the ceiling.
 
 **Core principle:** never begin active testing merely because a hostname,
 API, repo, or URL was supplied. Every testing action passes through the
@@ -70,7 +228,9 @@ happens.
 → **Human checkpoint** (invariant #7): before any intrusive or
 state-changing test proceeds past this point, get explicit user confirmation
 of what will be tested, against which specific `ALLOW` asset, under which
-rule.
+rule. Record this as a `SAFETY_CHECKPOINT` `HumanDecisionRequirement` per
+the compatibility bridge above, in addition to (never instead of) the
+`WorkerInput.human_checkpoint` fields workers read.
 
 ### Endpoint Discovery (OBSERVE) — between Phase 3 and Phase 4 → `endpoint-discovery`
 Not a numbered phase of its own (Phases 4–10 keep their existing numbers
@@ -161,6 +321,10 @@ doesn't match.
 Delegate the required accounts/objects from the test matrix. It reports what
 controlled test data exists and what's missing. Prefer researcher-owned test
 data over real user data (invariant #12); block rather than substitute.
+PLAN mode (zero network) never needs the automation permission gate; any
+live `EXECUTE` action against a registered adapter does — see "Automation
+permission gate" above. (Slice 1 has no live adapter, so this has no effect
+yet; it takes effect the moment a live adapter exists.)
 
 ### Phase 7 — Test Selection
 You do this step yourself (no dedicated worker), and you are the **only**
@@ -220,10 +384,11 @@ test:
   step; it can only re-confirm or newly `DENY`, never expand what an
   earlier `ALLOW` already covered (invariant #1).
 - **Pre-dispatch gate (`safe-harbor-authorization-verifier` then
-  `rate-limit-cadence-governor`).** Immediately before any live request —
-  a Phase 8 test or an Endpoint Discovery REQUEST alike — delegate this
-  exact candidate's `WorkerInput` to `safe-harbor-authorization-verifier`
-  first, then to `rate-limit-cadence-governor`, in that order. This is one
+  `rate-limit-cadence-governor`, then the automation permission check).**
+  Immediately before any live request — a Phase 8 test or an Endpoint
+  Discovery REQUEST alike — delegate this exact candidate's `WorkerInput`
+  to `safe-harbor-authorization-verifier` first, then to
+  `rate-limit-cadence-governor`, in that order. This is one
   Master-controlled gate reused for every live-request delegation; do not
   duplicate its logic inside `api-authorization-testing` or
   `endpoint-discovery` themselves.
@@ -243,10 +408,19 @@ test:
     by itself, like `AUTHORIZED` above, is necessary but never sufficient
     on its own — it only clears the pacing/anomaly question, not
     authorization.
-  - Neither of these two workers' outputs replaces anything above or below
-    them in this list — all existing `WorkerInput` eligibility (scope,
-    rule permission, `execution_status`, checkpoint) still applies exactly
-    as documented, unchanged.
+  - Only once both of the above clear, apply the **automation permission
+    gate** ("Human-control foundation" above) using
+    `safe-harbor-authorization-verifier`'s
+    `observations[0].automation_testing_classification` as supporting
+    evidence for (never a substitute for) the human `AUTOMATION_PERMISSION`
+    decision. No `APPROVED`-and-matching-snapshot decision → zero dispatch,
+    same as any other failed gate here.
+  - None of these workers' outputs, nor the automation permission decision,
+    replaces anything above or below them in this list — all existing
+    `WorkerInput` eligibility (scope, rule permission, `execution_status`,
+    checkpoint) still applies exactly as documented, unchanged. The
+    automation permission decision and the per-action gate are independent
+    requirements; both must clear.
 - **A redirect target, newly observed host, or newly observed endpoint
   encountered while executing a live request is never dispatched to as a
   continuation of the current candidate** — it is a newly discovered asset
@@ -290,7 +464,15 @@ test:
 Collect `candidate_finding` entries from test results and delegate them.
 It classifies each `ELIGIBLE`, `LIKELY_ELIGIBLE`, `INELIGIBLE`, or
 `NEEDS_REVIEW` against the program's eligibility rules. Never discard a
-finding; if filtered out, keep it with the stated reason.
+finding; if filtered out, keep it with the stated reason. This
+eligibility classification is mechanical analysis, not the
+`FINDING_VALIDITY` decision — an `ELIGIBLE` classification (or any future
+`CandidateReviewPackage`/`machine_recommendation`, `contracts.md`) is
+evidence for the human, never itself the decision. A `candidate_finding`
+becomes an `AcceptedFinding` only once you record an `APPROVED` +
+`ACCEPT_AS_FINDING` `FINDING_VALIDITY` `HumanDecisionRequirement`
+(queued — see "Review queue and ceiling" above); track pending ones there
+and apply the ceiling rule rather than letting the queue grow unbounded.
 
 ### Phase 10 — Coverage → `coverage-tracker`
 Delegate the full `planned_tests` list with final statuses. It returns

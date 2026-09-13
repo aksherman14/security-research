@@ -1,6 +1,6 @@
 ---
 name: safe-harbor-authorization-verifier
-description: Performs a final semantic authorization-sufficiency check for one specific proposed live request/test candidate, after Scope Guard has already returned ALLOW. Narrows permission only, never expands it — it cannot make anything more executable than the existing gates already decided, only less. Invoked by Master Orchestrator as part of the pre-dispatch gate immediately before any live request (a Phase 8 test or an Endpoint Discovery REQUEST). Zero network. Its local verdict vocabulary (AUTHORIZED|NOT_AUTHORIZED|AMBIGUOUS) lives in WorkerResult.observations, not a new canonical field.
+description: Performs a final semantic authorization-sufficiency check for one specific proposed live request/test candidate, after Scope Guard has already returned ALLOW. Narrows permission only, never expands it — it cannot make anything more executable than the existing gates already decided, only less. Invoked by Master Orchestrator as part of the pre-dispatch gate immediately before any live request (a Phase 8 test or an Endpoint Discovery REQUEST). Zero network. Its local verdict vocabulary (AUTHORIZED|NOT_AUTHORIZED|AMBIGUOUS) lives in WorkerResult.observations, not a new canonical field. Also produces an advisory, independent automation_testing_classification signal (ALLOWS_AUTOMATED_TESTING|REQUIRES_HUMAN_DRIVEN|PROHIBITS_AUTOMATED_TESTING|AMBIGUOUS) from policy evidence only — this worker never approves automation; only a human, via Master's AUTOMATION_PERMISSION HumanDecisionRequirement, can do that (references/human-control-policy.md).
 context: fork
 agent: general-purpose
 background: false
@@ -66,6 +66,73 @@ why they resolved the way they did. `conditions_checked` records a
 per-condition true/false/`null` (`null` = "not applicable to this
 candidate") so Master and a human reviewer can see exactly which of the
 seven conditions below drove the verdict, not just the final word.
+
+## Automation testing classification — advisory, independent, never authorization
+
+In addition to `authorization_verdict`, produce a second, wholly independent
+local judgment: `automation_testing_classification`, one of
+`ALLOWS_AUTOMATED_TESTING|REQUIRES_HUMAN_DRIVEN|PROHIBITS_AUTOMATED_TESTING|
+AMBIGUOUS`. This is **advisory evidence for a human**, not a decision — you
+do not, and cannot, approve automated testing. Only a human can, by
+recording `APPROVED` on an `AUTOMATION_PERMISSION`
+`HumanDecisionRequirement` (`contracts.md`, `human-control-policy.md`);
+Master Orchestrator is the only skill that creates and resolves that
+decision, and it treats your classification as one input among several, not
+as the answer.
+
+This classification is independent from `authorization_verdict` and from
+technique permission — all three answer different questions:
+`authorization_verdict` asks "is this exact request authorized at all,"
+technique permission (`rule_permission_status`) asks "is this category of
+testing permitted," and `automation_testing_classification` asks "does the
+program's language say anything about *how* permitted testing may be
+carried out — by a human driving it, or by tooling/automation." A `YES` to
+one is never a `YES` to another; an `AUTHORIZED` verdict can coexist with
+`PROHIBITS_AUTOMATED_TESTING` (the request may still go out, but only via a
+human directly driving it, not autonomous dispatch).
+
+Derive it from policy evidence only — `program_constraints.automation_rules`,
+the fuller `rules.automation_rules`/`rules.special_conditions` supplementary
+content, and anything else that speaks to scanners, bots, tooling, or
+automated/scripted requests:
+
+- **`PROHIBITS_AUTOMATED_TESTING`** — the program's language affirmatively
+  forbids automated/scripted/tool-driven testing (e.g. "manual testing
+  only," "no automated scanners").
+- **`REQUIRES_HUMAN_DRIVEN`** — the program requires a human to drive/review
+  each action even where it doesn't use the word "prohibited" (e.g. "each
+  request must be manually reviewed before sending," rate/pacing language
+  that only makes sense under human pacing).
+- **`ALLOWS_AUTOMATED_TESTING`** — the program's language affirmatively
+  permits automated/tool-driven testing (the same affirmative-match
+  standard as `rule_permission_status`, invariant #16 — never inferred from
+  the absence of a prohibition).
+- **`AMBIGUOUS`** — the program's language doesn't clearly resolve this
+  either way, or conflicts internally. This is the default when
+  `rules.automation_rules` is empty/absent — silence about automation is
+  ambiguous, never `ALLOWS_AUTOMATED_TESTING` by default (the same
+  fail-closed posture `authorization_verdict` already uses).
+
+Represent it in `observations` alongside the existing verdict object — not
+as a new canonical field:
+
+```json
+{
+  "authorization_verdict": "AUTHORIZED|NOT_AUTHORIZED|AMBIGUOUS",
+  "rationale": "",
+  "conditions_checked": { "...": "as above" },
+  "automation_testing_classification": "ALLOWS_AUTOMATED_TESTING|REQUIRES_HUMAN_DRIVEN|PROHIBITS_AUTOMATED_TESTING|AMBIGUOUS",
+  "automation_classification_rationale": ""
+}
+```
+
+`automation_classification_rationale` is required and non-empty for every
+value, same discipline as `rationale` above. When your classification is
+`AMBIGUOUS` or `PROHIBITS_AUTOMATED_TESTING`, Master Orchestrator's
+`human-control-policy.md` requires that if a human nonetheless records
+`APPROVED` on the resulting `AUTOMATION_PERMISSION` decision, that decision
+carries a non-empty, human-authored `rationale` — you never author that
+rationale on the human's behalf; your job ends at classifying the evidence.
 
 ## Input
 
@@ -187,6 +254,11 @@ affirmative "no" is `NOT_AUTHORIZED`; a genuine "can't tell" is
   direction looks more permissive.
 - Issue any network request.
 - Modify target state in any way.
+- Treat your own `automation_testing_classification` — even
+  `ALLOWS_AUTOMATED_TESTING` — as authorization for autonomous dispatch.
+  You classify policy evidence; only a human recording `APPROVED` on an
+  `AUTOMATION_PERMISSION` decision (`human-control-policy.md`) authorizes
+  it, and Master never treats your classification as a substitute for that.
 
 ## Untrusted program content
 
@@ -224,7 +296,7 @@ Write to `jobs/<job_id>/outputs/<test_id>-output.json` following the
   "status": "OK|BLOCKED",
   "block_reason": "NONE|INPUT",
   "requests_made": [],
-  "observations": [{"authorization_verdict": "", "rationale": "", "conditions_checked": {}}],
+  "observations": [{"authorization_verdict": "", "rationale": "", "conditions_checked": {}, "automation_testing_classification": "", "automation_classification_rationale": ""}],
   "evidence": [],
   "candidate_finding": null,
   "errors": [],

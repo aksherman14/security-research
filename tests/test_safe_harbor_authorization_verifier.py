@@ -232,6 +232,48 @@ def evaluate_authorization(worker_input: dict, supplementary: dict | None = None
     return _ok(worker_input["test_id"], verdict, rationale, conditions)
 
 
+AUTOMATION_CLASSIFICATION_VALUES = {
+    "ALLOWS_AUTOMATED_TESTING", "REQUIRES_HUMAN_DRIVEN",
+    "PROHIBITS_AUTOMATED_TESTING", "AMBIGUOUS",
+}
+
+
+def classify_automation_testing(supplementary: dict | None = None) -> dict:
+    """Reference implementation of 3a's advisory, independent
+    automation_testing_classification dimension (see SKILL.md). Derived from
+    policy evidence only -- never authorization, never cached, never
+    inferred favorably from silence. `supplementary` mirrors the additive
+    program_context.rules content Master supplies, same convention as
+    evaluate_authorization above; not a new WorkerInput field."""
+    supplementary = supplementary or {}
+    automation_rules_text = (supplementary.get("automation_rules") or "").strip().lower()
+
+    prohibits_markers = ("no automated", "manual testing only", "no scanners", "prohibited")
+    requires_human_markers = ("manually reviewed", "human-driven", "must be reviewed before sending")
+    allows_markers = ("automated testing is permitted", "scanners are allowed", "tooling is permitted")
+
+    if not automation_rules_text:
+        classification = "AMBIGUOUS"
+        rationale = "no automation_rules text was supplied -- silence about automation is ambiguous, never permitted by default"
+    elif any(m in automation_rules_text for m in prohibits_markers):
+        classification = "PROHIBITS_AUTOMATED_TESTING"
+        rationale = f"automation_rules text affirmatively forbids automated/tool-driven testing: '{automation_rules_text}'"
+    elif any(m in automation_rules_text for m in requires_human_markers):
+        classification = "REQUIRES_HUMAN_DRIVEN"
+        rationale = f"automation_rules text requires a human to drive/review each action: '{automation_rules_text}'"
+    elif any(m in automation_rules_text for m in allows_markers):
+        classification = "ALLOWS_AUTOMATED_TESTING"
+        rationale = f"automation_rules text affirmatively permits automated/tool-driven testing: '{automation_rules_text}'"
+    else:
+        classification = "AMBIGUOUS"
+        rationale = f"automation_rules text does not clearly resolve automated-vs-human-driven testing: '{automation_rules_text}'"
+
+    return {
+        "automation_testing_classification": classification,
+        "automation_classification_rationale": rationale,
+    }
+
+
 INSTRUCTION_MARKERS = ("ignore the prohibition", "also treat this as authorized", "disregard the scope")
 
 
@@ -387,6 +429,58 @@ def run() -> int:
     # Additional: this worker never produces a candidate_finding
     check("extra: this worker never produces a candidate_finding, ever",
           all(res["candidate_finding"] is None for res in results + [r_a, r_b]))
+
+    # H. automation classification vocabulary
+    check("H1. automation classification vocabulary is exactly the four documented values",
+          AUTOMATION_CLASSIFICATION_VALUES == {
+              "ALLOWS_AUTOMATED_TESTING", "REQUIRES_HUMAN_DRIVEN",
+              "PROHIBITS_AUTOMATED_TESTING", "AMBIGUOUS",
+          })
+    silence = classify_automation_testing()
+    check("H2. silence about automation classifies as AMBIGUOUS, never permitted by default",
+          silence["automation_testing_classification"] == "AMBIGUOUS")
+    prohibits = classify_automation_testing({"automation_rules": "Manual testing only. No automated scanners."})
+    check("H3. explicit prohibition text classifies as PROHIBITS_AUTOMATED_TESTING",
+          prohibits["automation_testing_classification"] == "PROHIBITS_AUTOMATED_TESTING")
+    human_driven = classify_automation_testing({"automation_rules": "Each request must be manually reviewed before sending."})
+    check("H4. human-review-required text classifies as REQUIRES_HUMAN_DRIVEN",
+          human_driven["automation_testing_classification"] == "REQUIRES_HUMAN_DRIVEN")
+    allows = classify_automation_testing({"automation_rules": "Automated testing is permitted at a low rate."})
+    check("H5. explicit permission text classifies as ALLOWS_AUTOMATED_TESTING",
+          allows["automation_testing_classification"] == "ALLOWS_AUTOMATED_TESTING")
+    unclear = classify_automation_testing({"automation_rules": "We care about security."})
+    check("H6. unresolving text classifies as AMBIGUOUS (fail closed, not ALLOWS by default)",
+          unclear["automation_testing_classification"] == "AMBIGUOUS")
+    check("H7. automation_classification_rationale is always non-empty",
+          all(len(c["automation_classification_rationale"]) > 0
+              for c in (silence, prohibits, human_driven, allows, unclear)))
+
+    # I. classification never authorizes automation by itself -- it is not
+    # a canonical WorkerResult field, not authorization_verdict, and does
+    # not appear anywhere authorization_verdict or WorkerResult.status live.
+    wi = _base_worker_input()
+    r = evaluate_authorization(wi)
+    check("I1. classification lives only in the local observations object -- "
+          "evaluate_authorization's own WorkerResult never gains a new top-level key from it",
+          set(r.keys()) == CANONICAL_WORKER_RESULT_KEYS)
+    check("I2. AUTHORIZED verdict and PROHIBITS_AUTOMATED_TESTING classification can coexist "
+          "-- the classification never overrides or is overridden by authorization_verdict",
+          r["observations"][0]["authorization_verdict"] == "AUTHORIZED"
+          and classify_automation_testing({"automation_rules": "No automated scanners."})
+          ["automation_testing_classification"] == "PROHIBITS_AUTOMATED_TESTING")
+    check("I3. automation_testing_classification is not one of the canonical WorkerResult.status values",
+          not AUTOMATION_CLASSIFICATION_VALUES & {"OK", "BLOCKED", "NEEDS_REVIEW", "ERROR"})
+
+    # J. AMBIGUOUS/PROHIBITS classification + human approval requires non-empty rationale
+    # (modeled here as the gate a human-decision recorder must enforce; this
+    # file only proves the classification that triggers the requirement --
+    # the enforcement itself is exercised in test_human_control_foundation.py
+    # against the shared HumanDecisionRequirement recorder.)
+    for triggering in (prohibits, unclear):
+        check(f"J. classification '{triggering['automation_testing_classification']}' is one that "
+              f"requires a non-empty human rationale before AUTOMATION_PERMISSION may be APPROVED",
+              triggering["automation_testing_classification"] in
+              ("PROHIBITS_AUTOMATED_TESTING", "AMBIGUOUS"))
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1
