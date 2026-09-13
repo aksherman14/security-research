@@ -1162,6 +1162,716 @@ tool-use run is mechanically incapable of a second request. `MockTransport`
 itself is **not** implemented in Slice 2A; it belongs to a future live-
 execution slice (Slice 2B).
 
+## Status: Slice 2B — one-request network execution harness (additive; Slice 1/2A frozen)
+
+Slice 2B adds exactly one new capability on top of the frozen Slice 1 PLAN
+and Slice 2A `LOCAL_EXECUTE` behavior above: a **structural, one-request-
+per-action network execution harness** — the reference machinery a future
+slice needs before any vulnerability class can send a live request. Slice
+2B does **not** grant live-testing capability to anything: it introduces
+the harness pieces (a typed `NetworkAction`, host normalization, a
+single-use transport abstraction, a network eligibility/preflight model,
+and sanitized request/response/body/query/header handling) and proves them
+against a mock/reference transport only. **No vulnerability class gains
+network capability in this slice.** `NETWORK_EXECUTE_CAPABLE_CLASSES` is an
+explicit, structural set — always empty in Slice 2B — so an attempt to
+dispatch any of this worker's 23 canonical classes through `NETWORK_EXECUTE`
+fails closed, identically in kind to how Slice 2A refuses a class outside
+its own two supported classes. Everything documented above this section
+(PLAN, `LOCAL_EXECUTE`, the per-class matrix, ownership provenance,
+credential *reference*-format rules, human-checkpoint planning, and every
+fail-closed condition already established) is unchanged and still governs
+those modes exactly as before.
+
+Slice 2B still makes **zero real network requests.** The harness pieces
+described below are only ever exercised, in this slice, against a
+reference/test `SingleUseTransport` built for
+`tests/test_oauth_authentication_testing_worker.py` — never against a live
+socket, and never through this worker's normal per-`vulnerability_class`
+dispatch path, which (because the capability set above is empty) can never
+even construct a `NetworkAction` or reach a transport boundary.
+
+### `execution_mode` vocabulary extended: `NETWORK_EXECUTE`
+
+The worker-local `execution_mode` discriminator Slice 2A introduced now
+recognizes a second value: `"NETWORK_EXECUTE"`, alongside the existing
+`"LOCAL_EXECUTE"`. This is a vocabulary extension only — Slice 2A refused
+`execution_mode == "NETWORK_EXECUTE"` outright (local
+`NETWORK_EXECUTE_NOT_AVAILABLE`) because the value didn't mean anything
+yet; Slice 2B gives it a real, narrowly-scoped meaning (dispatch to the
+harness below), but that meaning still resolves to a fail-closed
+`BLOCKED`/`SETUP` result for every one of this worker's 23 canonical
+classes, because `NETWORK_EXECUTE_CAPABLE_CLASSES` is empty.
+`NETWORK_EXECUTE` is **never inferred or defaulted** — it must be supplied
+explicitly on every invocation, exactly like `execution_mode` already had
+to be for `LOCAL_EXECUTE`.
+
+The worker-local, non-canonical `mode` field gains a corresponding third
+recognized value, `"NETWORK_EXECUTE"` (alongside `"PLAN"` and
+`"LOCAL_EXECUTE"`), which dispatches to a separate reference function
+(`network_execute_worker` in the test file's reference implementation) —
+structurally distinct from `plan_worker` and `local_execute_worker`, never
+sharing a code path with either. Any `mode` value other than these three is
+refused exactly as before: `status: "BLOCKED"`, `block_reason: "SETUP"`,
+local `PLAN_ONLY_CAPABILITY`, zero requests — this reason code's name
+predates Slice 2A/2B and is kept unchanged so existing consumers of it
+don't need to change; it now means "not one of this worker's three
+recognized modes," never literally "PLAN only."
+
+### `NETWORK_EXECUTE_CAPABLE_CLASSES` — a structural, empty set in this slice
+
+```
+NETWORK_EXECUTE_CAPABLE_CLASSES = frozenset()
+NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES = frozenset()
+```
+
+Both are always empty in Slice 2B, mirroring exactly the discipline Slice
+2A already established for `LOCAL_EXECUTE_FINDING_CAPABLE_CLASSES`: this is
+a load-bearing invariant, not merely "every branch happens to return the
+same thing today." A `mode: "NETWORK_EXECUTE"` invocation naming *any* of
+this worker's 23 canonical classes — including `OAUTH_TOKEN_AUDIENCE` and
+`OAUTH_SCOPE_ENFORCEMENT`, which already have a `LOCAL_EXECUTE` path —
+fails closed before `execution_mode`, ownership, or any other precondition
+is even inspected: `status: "BLOCKED"`, `block_reason: "SETUP"`, local
+`NETWORK_EXECUTE_UNSUPPORTED_CLASS`, zero requests. **Extending network
+capability to any class is a deliberate, visible change to this constant in
+a future slice — never a silent side effect of adding this harness.**
+
+### Network eligibility / preflight model
+
+Before secret resolution or any transport attempt, a `NETWORK_EXECUTE`
+dispatch (in the reference/test harness path — never reachable through the
+worker's own per-class dispatch while the capability set above stays
+empty) must independently satisfy every one of the following, in order, no
+inference, no fallback, no substitution, and no eligibility cached from a
+different action. Every one of these is consumed only from already-
+established canonical `WorkerInput`/Master-projected values, or from this
+worker's own already-frozen ownership model — `network_preflight` never
+manufactures, invents, or self-asserts an approval field of its own (see
+"Canonical upstream gating provenance" immediately below):
+
+1. `scope_verdict == "ALLOW"`
+2. `rule_permission_status == "PERMITTED"`
+3. `execution_status == "PLANNED"`
+4. `human_checkpoint.required == false` OR `human_checkpoint.satisfied ==
+   true` — checked unconditionally, exactly like every other worker in
+   this project; `NETWORK_EXECUTE` never gets a locality-based exception
+   (there is none here to claim — this is live network activity).
+5. `execution_mode == "NETWORK_EXECUTE"` — the same independent,
+   non-inferred discriminator Slice 2A already established for
+   `LOCAL_EXECUTE`; missing/absent is treated identically to any other
+   unrecognized value — it is never defaulted to `"NETWORK_EXECUTE"`
+   merely because this is the network-preflight code path.
+6. Every participating controlled principal has independently-proven
+   ownership (`researcher_controlled == true` and a valid structured
+   `provenance_reference`, per "Ownership provenance reference format"
+   above) and none is third-party-flagged — the identical standard PLAN and
+   `LOCAL_EXECUTE` already hold to.
+7. A structurally valid `NetworkAction` (see below) — an exact planned
+   host, exact planned method, exact planned path, and a supported
+   `request_classification` — was already constructed; a missing or
+   invalid one is a fail-closed `SETUP` condition, never guessed at.
+8. The transport's `redirect_following_disabled` capability reads exactly
+   `true` (see "Redirect-disable capability" below) — `false`, unknown, or
+   any other truthy-but-not-`True` value (`1`, `"true"`, `"yes"`, an
+   arbitrary object) fails closed before dispatch; equality is checked with
+   `is not True`, never a generic truthiness test.
+
+Because `NETWORK_EXECUTE_CAPABLE_CLASSES` is empty in this slice, this
+preflight model is never reached through the worker's normal
+per-`vulnerability_class` dispatch — every class is refused earlier, at the
+capability gate. This model exists so the harness pieces below have a
+single, well-defined gate to test directly, and so a future slice that adds
+a capable class has a preflight ready to wire in without redesigning it.
+
+### Canonical upstream gating provenance
+
+`network_preflight` is a pure consumer, never an issuer, of approval. It
+reads exactly four already-established canonical/Master-projected values —
+`scope_verdict`, `rule_permission_status`, `execution_status`, and
+`human_checkpoint` — off `WorkerInput`, plus this worker's own frozen
+principal-ownership model; it never reads, defines, or accepts any field
+that a caller could self-assert as if it were one of those. Concretely:
+
+- `NetworkAction` never carries, and must never be extended to carry, any
+  of `scope_verdict`, `rule_permission_status`, `execution_status`,
+  `human_checkpoint`, or an equivalent gating field — it is a request-
+  intent description only, never an authorization carrier (see
+  "`NetworkAction` immutability" below for the structural test that
+  enforces this).
+- Automation permission and rate/cadence pacing are **upstream dispatch
+  invariants, not fields this worker checks.** Neither
+  `AUTOMATION_PERMISSION` nor a rate/cadence-governor verdict is a
+  canonical `WorkerInput` field (see `references/contracts.md`'s
+  `WorkerInput` schema) — there is nothing for this worker to (mis)trust on
+  its own input for either, so `network_preflight` deliberately does not
+  check them at all. This is the same structural position
+  `test-environment-builder/SKILL.md`'s EXECUTE mode already documents
+  ("This worker cannot see AUTOMATION_PERMISSION directly — it is not part
+  of `WorkerInput`"). Master Orchestrator's own automation-permission gate,
+  and its pre-dispatch call to `rate-limit-cadence-governor`, are the only
+  things that may ever invoke this worker in `NETWORK_EXECUTE` mode in the
+  first place — satisfying both is a precondition of dispatch, never
+  something this worker verifies for itself.
+- This worker must never accept, read, or be extended to read a caller-
+  supplied boolean claiming either of those is satisfied — for example an
+  invented `automation_permission_established`, `automation_permission_
+  satisfied_by_master`, `cadence_gate_satisfied`, or `rate_limit_gate_
+  satisfied` field. Such a field would be exactly the kind of self-
+  assertable approval a worker/caller could simply fabricate, and
+  `network_preflight`'s reference implementation reads no such field
+  anywhere in its logic.
+
+### `NetworkAction` — reference request-intent model
+
+A closed, positively-typed description of exactly one planned network
+call, never a single raw URL string:
+
+```json
+{
+  "action_id": "",
+  "method": "GET|HEAD|OPTIONS|POST",
+  "scheme": "HTTPS",
+  "host": "",
+  "port": null,
+  "path": "",
+  "query_parameters": {},
+  "header_references": [],
+  "body_classification": null,
+  "expected_redirect_behavior": "MUST_NOT_FOLLOW",
+  "credential_references": [],
+  "request_classification": ""
+}
+```
+
+- `method` — exactly one of `GET|HEAD|OPTIONS|POST` — the currently
+  justified safe method set for this slice's *live* network harness only.
+  This is a Skill #11 network-harness-local narrowing, never a change to
+  `contracts.md`'s own broader `http_method` enum used elsewhere in the
+  project (that enum still includes `PUT`/`PATCH`/`DELETE` for the workers
+  that legitimately need them). `PUT`, `PATCH`, and `DELETE` are not
+  supported by this harness in this slice — a `NetworkAction` naming one of
+  them is rejected (`NETWORK_ACTION_INVALID`) before dispatch, never
+  guessed at or coerced. A future slice may widen this set through a
+  reviewed change; Slice 2C itself only needs `GET`.
+- `scheme` — exactly `HTTPS`. This slice's live harness supports **no other
+  scheme** — `HTTP` is not accepted, with no downgrade-reason path of any
+  kind (a `scheme: "HTTP"` `NetworkAction` is `NETWORK_ACTION_INVALID`,
+  full stop). If a future, explicitly scoped program genuinely requires
+  HTTP, that support is added later through a deliberate, reviewed change —
+  never as an implicit fallback here.
+- `host` — a single, already-normalized bare hostname (see "Host
+  validation hardening" below) — never inferred, never derived from a prior
+  action's response, never a wildcard.
+- `port` — `null` (scheme default) or an explicit integer; a port is never
+  read out of the `host` string itself (see below) — that shape is always
+  rejected as an invalid host, so a port can only ever arrive as this
+  separate, explicit field.
+- `path` — a normalized path string only; a query string or fragment
+  embedded in `path` is rejected as an invalid `NetworkAction`, not
+  silently split out.
+- `query_parameters` — a plain key/value mapping, subject to the query
+  redaction model below at output time — never raw-serialized wholesale
+  into any persisted output.
+- `header_references` — references only (never raw header values) to
+  headers the live call would need; resolved, if at all, only at the
+  transport boundary, never persisted.
+- `body_classification` — a label for what kind of body (if any) the
+  request carries, never the raw body itself.
+- `expected_redirect_behavior` — always `"MUST_NOT_FOLLOW"` in this
+  project; a `NetworkAction` with any other value is invalid and never
+  reaches preflight.
+- `credential_references` — typed secret references only, resolved (if at
+  all) immediately before the transport boundary — see "Secret references"
+  below.
+- `request_classification` — a short label (e.g.
+  `"OAUTH_AUTHORIZATION_REDIRECT_PROBE"`) describing what kind of planned
+  network action this is, for the reader's benefit — never itself a
+  vulnerability judgment.
+
+### `NetworkAction` immutability
+
+Once constructed, a `NetworkAction` is immutable end-to-end — not merely a
+frozen top-level object that still exposes a mutable dict/list underneath.
+Every field is either an already-immutable scalar (`action_id`, `method`,
+`scheme`, `host`, `port`, `path`, `body_classification`,
+`expected_redirect_behavior`, `request_classification`) or an explicitly
+frozen container: `query_parameters` is an immutable mapping (never a plain
+`dict`), and `header_references`/`credential_references` are tuples (never
+lists). `host`, `port`, `method`, `scheme`, `path`, `query_parameters`,
+`header_references`, `credential_references`, `request_classification`, and
+the redirect policy (`expected_redirect_behavior`) are therefore all
+unreachable to mutation after construction — an attempted reassignment of
+any top-level field, or an attempted item-assignment/append into a nested
+container, raises immediately rather than silently succeeding. A regression
+test asserts both: a direct field reassignment fails, and a nested
+`query_parameters`/`header_references` mutation attempt fails.
+
+### Host validation hardening
+
+`host` is normalized deterministically and cheaply — the same discipline
+`test-environment-builder/SKILL.md`'s Shopify adapter already established
+for its own host normalization (`_normalize_shopify_host` in
+`tests/test_environment_builder.py`), extended here for the fields this
+harness additionally needs to reject. Normalization never raises; it
+returns "invalid" for anything that isn't a bare, planned hostname:
+
+- Leading, trailing, or internal whitespace → rejected.
+- An embedded path (`/`), query (`?`), fragment (`#`), userinfo (`@`), or
+  wildcard (`*`) character anywhere in the string → rejected.
+- A colon anywhere in the string → rejected. A port is **only** ever
+  accepted as `NetworkAction.port`'s own separate, explicit field — never
+  parsed out of the host string, so an "unplanned" port embedded in `host`
+  is structurally impossible to smuggle through.
+- Casing is normalized consistently (lowercased).
+- Exactly one trailing DNS dot is stripped consistently, matching the
+  existing repo host-normalization precedent; a value that becomes empty
+  after stripping is rejected.
+- A host is never derived from a response, never inferred from a redirect
+  `Location`, and never expanded to cover a "related" host — normalization
+  only ever narrows or rejects what was already explicitly planned, never
+  substitutes a different one.
+
+### `SingleUseTransport` — TEST/REFERENCE abstraction only
+
+**Not a production Python runtime module** — it exists only in
+`tests/test_oauth_authentication_testing_worker.py`, to let a reference
+test assert the one-request-per-action guarantee structurally, the same
+role `test_environment_builder.py`'s `MockTransport` already plays for
+Skill #7's own one-request rule.
+
+```
+SingleUseTransport:
+  attempts_used = 0
+  max_attempts = 1
+  redirect_following_disabled: bool  # explicit capability, not assumed
+
+  execute(network_action):
+    if attempts_used >= max_attempts: raise TransportExhaustedError
+    attempts_used += 1                 # incremented BEFORE the call
+    perform exactly one mock/reference transport call
+    return sanitized transport result  # or raise, if simulating a failure
+    # transport remains permanently exhausted from here on
+```
+
+A second `execute()` call always raises `TransportExhaustedError` (or an
+equivalent local, deterministic structural error) — this is a **request-
+budget bug in the caller**, never a network response, a target rejection,
+or a security finding, and it is never mapped to an HTTP status or any
+other semantic outcome. There is no retry code path anywhere in this class
+or anywhere that calls it.
+
+### Attempt counting on failure
+
+`attempts_used` increments **before** the underlying simulated call, so a
+request attempt consumes the one-shot budget even when the simulated
+outcome is a timeout, a connection reset, a generic transport exception, a
+malformed response, `429`, a `5xx`, or a `3xx` — every one of these still
+counts as "the one request was sent." None of them ever triggers a retry,
+a replacement transport, a corrective request, or a second request to
+"validate" the first — identical in spirit to
+`test-environment-builder/SKILL.md`'s "One action, one request" rule.
+
+### Redirect-disable capability
+
+The transport exposes `redirect_following_disabled` as an explicit,
+readable property — never merely assumed because an option was passed.
+Preflight reads this property and fails closed, before any dispatch, if it
+is `false` or unknown/absent: `status: "BLOCKED"`, `block_reason: "SETUP"`,
+local `REDIRECT_DISABLE_UNVERIFIED`, `requests_made == []`. There is no
+best-effort mode. **For a future live slice:** if the actual HTTP tool
+available to a live execution cannot guarantee that automatic redirect
+following is disabled, that tool must not be used to send the request at
+all — this is a hard capability gap (`BLOCKED`/`SETUP`), never something to
+route around with a "we'll just check the first response and hope
+redirects weren't auto-followed" approach.
+
+### Redirect response handling
+
+A `3xx` response is recorded (status, a safe `location_classification` —
+never the raw `Location` value, per "Query audit safety"/"Response
+handling" below) and treated as **terminal** for this one action:
+`redirect_observed` is set `true`, and execution stops. The harness never
+follows the `Location`, never constructs a second `NetworkAction` from it,
+and never resolves the redirect target into another request of any kind —
+the exact same discipline `test-environment-builder/SKILL.md`'s "Redirect
+suppression" already documents for its own one-request rule, applied here
+to a still-more-general harness.
+
+### Query audit safety
+
+Query parameters on a `NetworkAction` are audited into output using a
+**positive allowlist**, built as a brand-new object field-by-field — never
+a copy-then-strip of the input mapping, identical in spirit to Slice 2A's
+"Output allowlist is positive construction":
+
+- `code`, `access_token`, `refresh_token`, `id_token`, `client_secret`,
+  `assertion`, `client_assertion`, `token`, `session`, `password` — never
+  persisted in any form, not even a fingerprint. These keys are dropped by
+  omission.
+- `state`, `nonce`, `code_challenge` — persisted only as a full,
+  untruncated SHA-256 fingerprint (`"sha256:<hex>"`, identical construction
+  to Slice 2A's `token_fingerprint`) — never the raw value. The fingerprint
+  supports correlation across observations only; it makes no authenticity
+  claim.
+- `client_id`, `response_type`, `scope` — a small, safe, preplanned
+  metadata allowlist that may be persisted as a bounded raw value
+  (truncated, never causing an error, if implausibly long).
+- `redirect_uri` is deliberately **not** in that raw-persistable allowlist.
+  Because `redirect_uri` can itself embed a secret (a token appended to a
+  callback URL, for example), it is never persisted raw — only
+  `redirect_uri_present` (boolean), `redirect_uri_sha256` (a full,
+  untruncated SHA-256 fingerprint), `redirect_uri_scheme_classification`,
+  and `redirect_uri_host_classification` are. Raw `path`/`query`/`fragment`
+  components of a `redirect_uri` value are not persisted in this slice.
+- Any other, unlisted query key — dropped by omission. There is no
+  wholesale/"echo everything except the deny-listed keys" mode anywhere in
+  this harness; only an explicitly allowlisted key is ever persisted, in
+  the form its category permits.
+- **Defense-in-depth secret-value matching.** After secrets are resolved at
+  the transport boundary, any query parameter value that exactly equals an
+  already-resolved secret value is dropped regardless of its key name —
+  even an unknown/nonstandard key (e.g. `weird_custom_param`) can never
+  smuggle a resolved secret through simply by using a name that isn't on
+  the sensitive-key list above. Unknown query keys/values are never named
+  individually; at most `unknown_query_parameter_count` is recorded.
+
+### Header safety
+
+Response (and any recorded request) headers are never persisted verbatim.
+Header names are matched **case-insensitively** before classification (an
+`Authorization`, `authorization`, or `AUTHORIZATION` header is treated
+identically). `Authorization`, `Cookie`, `Set-Cookie`,
+`Proxy-Authorization`, and any API-key- or client-secret-bearing header are
+reduced, at most, to a single safe boolean/classification — "a protected
+header was present" — never a value, a prefix, a suffix, or a partial
+credential.
+
+Persisted header **names** (never values) use a **positive allowlist**
+(e.g. `content-type`, `accept`) rather than a growing blocklist — a
+protected header is never named individually, and neither is any other,
+unrecognized header name; both are folded into a bounded
+`unknown_header_count`/`protected_header_present` summary instead. No
+header dump of any kind (protected, safe, or unknown) is ever persisted
+wholesale.
+
+### Secret references
+
+Slice 2B does not overbuild credential typing: the harness recognizes
+exactly the same `SUPPORTED_SECRET_TYPES` Slice 2A already established
+(`{"ACCESS_TOKEN"}`), plus explicit recognition that `CLIENT_ID` is
+**non-secret metadata** — it is never routed through secret resolution
+merely because OAuth happens to use it; a `CLIENT_ID`-typed reference is
+skipped, not resolved. `CLIENT_SECRET`, `AUTH_CODE`, and `REFRESH_TOKEN`
+remain unsupported in this slice, exactly as Slice 2A left them, and fail
+`UNSUPPORTED_SECRET_TYPE` if ever supplied — this harness does not
+introduce live capability for any of them.
+
+Resolution of a supported `env:<KEY>` reference happens **only** after
+every preflight gate above has already passed, and **only** immediately
+before the transport boundary — never earlier, and never persisted back
+onto `NetworkAction` or into any `WorkerResult` field. The transport itself
+never returns a resolved secret value in its result.
+
+### Secret object repr safety
+
+A resolved secret value must never appear in `repr()`/`str()` of any object
+this harness touches — a raw sentinel appearing in a debug print, an
+assertion message, or a serialized log line is exactly as dangerous as it
+appearing in a persisted field. Concretely: `NetworkAction` only ever
+stores an `env:<KEY>` *reference* on `credential_references`, never a
+resolved value, so its own `repr()` is safe by construction; the resolved
+secret value itself exists only inside the smallest immediate local scope
+at the transport boundary (used solely for the defense-in-depth query-value
+match in "Query audit safety") and is never assigned to a field of any
+dataclass, exception, or result object that has an auto-generated `repr()`.
+This must hold even when a transport call fails: an exception object
+raised by the transport is never constructed with, or allowed to
+interpolate, a resolved secret value into its own message. A regression
+test exercises this end-to-end — resolving a sentinel secret value and
+then asserting it is absent from `repr()`/`str()` of the `NetworkAction`,
+the transport exception, and the final result, including on a failure
+path.
+
+### Request body hash safety
+
+The raw request body is never persisted. Automatic hashing is **not** the
+default: only `body_present` (boolean) and `body_length`/
+`content_type_classification` metadata are always available. A full SHA-256
+`request_body_sha256` (`"sha256:<hex>"`) is computed **only** when
+`body_classification` is one already known to be safe/non-secret in this
+slice (the reference constant `REQUEST_BODY_HASH_SAFE_CLASSIFICATIONS`); a
+`SECRET_BEARING`/`CREDENTIAL_BEARING`/`AUTHENTICATION_MATERIAL`-classified
+body, an unrecognized classification, and a missing/`null` classification
+all fail conservative — metadata only, no hash. No body content of any kind
+is ever echoed into an error or exception message.
+
+### Response body hash safety
+
+The raw response body is never persisted either, and hashing it is even
+more conservative than the request-body rule above: OAuth responses may
+carry `code`/`access_token`/`refresh_token`/`id_token`/session values or
+other PII, so this slice's safe-to-hash classification set
+(`RESPONSE_BODY_HASH_SAFE_CLASSIFICATIONS`) is **deliberately empty** — a
+`response_body_hash` is never computed for any response in this slice,
+including a JSON/form OAuth-shaped one, regardless of its
+`content_type_classification`. Always-available safe metadata is:
+`response_body_present`, `response_length` (bounded — see "Response
+limits" below), `content_type_classification`, and `response_truncated`. A
+future slice may introduce a narrow, explicitly-safe classification that
+does get hashed; until then, omission is preferred over any risk of
+correlating response content across observations.
+
+### Response limits
+
+Conservative live bounds are fixed now, ahead of Slice 2C's actual client
+integration:
+
+- `MAX_RESPONSE_BODY_BYTES = 1_048_576` (1 MiB) — reading is modeled as
+  stopping at this bound; a response body beyond it is bounded at exactly
+  this many bytes and marked `response_truncated: true`, never consumed as
+  an arbitrarily large stream.
+- `MAX_LOCATION_BYTES = 8192` — a `Location` value beyond this is
+  classified `OVERSIZED` rather than stored or parsed.
+- `MAX_CONTENT_TYPE_BYTES = 1024` — a `Content-Type` value beyond this is
+  classified `OVERSIZED` rather than parsed.
+
+These bounds are modeled and tested here **only against the mock/reference
+transport** — passing those tests proves the reference logic's own rule is
+internally consistent, not that a real HTTP client enforces a bounded read.
+**Slice 2C must configure the actual live HTTP client to honor these
+bounds** (e.g. a streaming/bounded read, not "read the whole body then
+truncate") before any real request is sent — see "Actual HTTP client
+blocker for Slice 2C" below.
+
+### Timeout model
+
+Fixed, conservative harness timeout constants for future live use — never
+plan-controlled, never read from `WorkerInput`, and never retried on
+expiry:
+
+- `CONNECT_TIMEOUT_SECONDS = 5`
+- `READ_TIMEOUT_SECONDS = 15`
+- `OVERALL_TIMEOUT_SECONDS = 20`
+
+These are reference/documentation constants in this slice — modeled and
+asserted as immutable bounded defaults by the reference tests, but not yet
+wired into an actual HTTP client, because no live client exists yet in this
+slice. **Slice 2C must configure the actual live HTTP client to enforce
+these connect/read/overall timeouts** before any real request is sent —
+see "Actual HTTP client blocker for Slice 2C" below.
+
+### Response handling
+
+Only sanitized metadata is ever persisted from a transport result:
+`status_code`, `response_length`, `response_truncated`,
+`content_type_classification` (see "Response body hash safety" for
+`response_body_hash`'s own, stricter rule), `location_classification`,
+`redirect_host_classification` (a classification only, never the raw
+redirected-to host — see "Host validation hardening"; a response's `Location`
+value **never** mutates the planned `NetworkAction.host`), `request_count`,
+and a `transport_result` summary. No raw response body, no raw
+`Set-Cookie`, and no wholesale response-header dump are ever persisted. An
+unexpected `Location` value is classified, never blindly stored.
+
+### `requests_made` model and transport-outcome vocabulary
+
+Each `requests_made` entry carries a neutral `transport_outcome` value from
+a small, closed enum — transport state only, never an inference about
+whether bytes actually reached the server beyond what is actually known:
+
+- `NOT_ATTEMPTED` — reserved for a future shape that records a planned-but-
+  never-dispatched action explicitly; a preflight-blocked invocation today
+  simply has no `requests_made` entry at all (see below) rather than a
+  fabricated `NOT_ATTEMPTED` one.
+- `ATTEMPTED_NO_RESPONSE` — the transport was called and raised (timeout,
+  connection error, or any other transport exception) before a response was
+  received.
+- `RESPONSE_RECEIVED` — the transport returned an actual response (any
+  status code, including `3xx`/`429`/`5xx`).
+
+Rules:
+
+- A preflight-blocked invocation: `requests_made == []`, unconditionally —
+  identical in kind to PLAN's and `LOCAL_EXECUTE`'s own zero-network
+  guarantees, just for a different reason (never dispatched, rather than
+  never network-capable at all). No fake `NOT_ATTEMPTED` entry is
+  fabricated to fill this list.
+- An attempted call — success, `3xx`, `4xx`, `5xx`, `429`, a timeout, a
+  connection error, or any other transport exception — produces **exactly
+  one** sanitized `requests_made` entry, never zero (an attempt was made)
+  and never more than one (the harness never retries). Suggested fields:
+  `method`, `normalized_host`, `path`, `request_classification`,
+  `response_status`, `redirect_observed`, `response_length`,
+  `transport_outcome`. No raw secrets, no raw protected-header values, and
+  no raw `state`/`nonce`/`code_challenge` value ever appear in this entry.
+
+### Status handling — harness-only, never a vulnerability conclusion
+
+This harness never produces a security judgment; it only reports what
+happened, sanitized:
+
+- `2xx` → completed (`status: "OK"`).
+- `3xx` → completed, `redirect_observed: true`, no follow.
+- `400`/`401`/`403` → completed, semantic response recorded as-is (`OK`) —
+  interpretation is for a future class layer, never this harness.
+- `404` → completed (`OK`); a future class layer may treat this as a
+  setup/target concern — this harness makes no such claim itself.
+- `409` → completed (`OK`); a future class layer may mark `NEEDS_REVIEW` —
+  this harness itself does not.
+- `429` → `status: "NEEDS_REVIEW"`, no retry.
+- `5xx` → `status: "NEEDS_REVIEW"`, no retry.
+- A timeout or other transport exception → `status: "ERROR"`, no retry, and
+  the underlying exception's own text/arguments are never inspected,
+  formatted, or persisted (identical discipline to Slice 2A's JWT-decode
+  exception safety) — only a fixed, sanitized description is ever recorded.
+- `TransportExhaustedError` (or the local reference equivalent) is a local,
+  structural harness bug — a caller requested a second request against an
+  already-exhausted transport. It is **never** a network response, a
+  target rejection, or a security finding, and it is never mapped to any
+  HTTP status.
+
+### Transport result type
+
+The network harness's internal reference return type — conceptually
+`TransportResult` — is a **neutral transport-layer structure only**. It
+carries `status`/`block_reason`/`requests_made`/`observations`/`errors` and
+structurally **cannot** hold `candidate_finding`, `finding`, `severity`,
+`vulnerability_status`, `reportability`, `impact`, or any other
+`WorkerResult`.status-like vulnerability-judgment field — those field names
+are asserted absent from this type at load time, not merely never
+populated by today's branches. Only a thin, separate conversion step widens
+a `TransportResult` into the canonical `WorkerResult` shape this worker
+must return (adding `evidence: []`, `candidate_finding: null`,
+`warnings: []`, `follow_up_required: []` — fields a transport-layer result
+has no basis to ever compute), and that conversion never invents a finding
+either. Mapping a transport observation into an actual class-level verdict
+is deferred entirely to a future Slice 2C class layer; `TransportResult`
+itself is never extended with a finding-shaped field to support that later
+— that mapping happens in a different type, at a different layer.
+
+### `candidate_finding`
+
+Always `null` in Slice 2B, for two independent, overlapping reasons: (1)
+`NETWORK_EXECUTE_CAPABLE_CLASSES` is empty, so no class-level dispatch can
+ever reach a point where a finding could be produced at all, and (2)
+`NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES` is its own separate, also-empty
+structural set — mirroring Slice 2A's `LOCAL_EXECUTE_FINDING_CAPABLE_CLASSES`
+discipline — so even the harness-level reference functions exercised
+directly by the test file never populate `candidate_finding`. There is no
+vulnerability-interpretation layer anywhere in Slice 2B, and (per "Transport
+result type" above) the harness's own internal result type could not carry
+one even if a branch mistakenly tried.
+
+### Human control
+
+`NETWORK_EXECUTE` cannot approve automation permission, satisfy a
+`SAFETY_CHECKPOINT`, create or approve a `HumanDecisionRequirement`,
+approve a finding's validity, or approve a submission, and it cannot even
+*see* automation-permission or rate/cadence-gate status directly — neither
+is a canonical `WorkerInput` field (see "Canonical upstream gating
+provenance" above). The only thing `NETWORK_EXECUTE` actually consumes from
+canonical `WorkerInput` for eligibility is `human_checkpoint.satisfied` (via
+the same generic `human_checkpoint` formula every other mode already
+checks) — exactly the same one-directional relationship every other mode
+in this worker already has with Master Orchestrator's human-control
+machinery. Automation permission and cadence pacing being satisfied is an
+**upstream dispatch invariant**: Master's own gate and its call to
+`rate-limit-cadence-governor` are what stand between "a test is PLANNED"
+and "this worker is ever invoked in `NETWORK_EXECUTE` mode at all" — this
+worker never re-derives, re-checks, or accepts a caller-supplied assertion
+of either. There is no local/network mode that bypasses any of this, and
+none of `NETWORK_EXECUTE`'s locality or mode selection ever substitutes for
+a human decision this worker isn't the owner of.
+
+### Provider neutrality
+
+Identical to every other mode in this worker: no branch anywhere in this
+harness for Google, Microsoft, GitHub, Okta, Auth0, Cognito, Shopify,
+HackerOne, or any other named provider/platform. `provider_type` remains
+purely informational, echoed back where useful, never inspected in a
+conditional.
+
+### Live enforcement limitation (documentation only)
+
+The one-request-per-action guarantee above is **structurally enforced by
+the reference `SingleUseTransport` in tests** — proving the *documented
+reference logic* never sends more than one request by design. **Current
+live SKILL.md/Claude Code execution does not provide an OS/runtime-level
+HTTP request-count primitive** (identical, honestly-stated limitation to
+`test-environment-builder/SKILL.md`'s own "Architecture limitation").
+Passing these reference tests therefore does **not** prove a live subagent
+following this document is *physically incapable* of issuing a second
+request outside the intended harness — it proves the reference decision
+logic is internally consistent and never designed to. **Live execution
+must follow the one-request instruction strictly**, and **initial real
+tests must be manually supervised, with the transcript reviewed after
+every individual action**, exactly as this document requires before any
+future slice is allowed to claim live capability. This limitation is
+stated here deliberately, not hidden or softened.
+
+### First-live human speedbump (execution procedure/checkpoint)
+
+No new foundation field is added for this — it is a required *execution
+procedure*, not a canonical `WorkerInput`/`WorkerResult` change, and it
+never lets the worker auto-satisfy it on the human's behalf. **Until the
+live one-request mechanism above has actually been proven safe in a future
+Slice 2C (a real HTTP client verified to behave as documented, per "Actual
+HTTP client blocker for Slice 2C" below), every single `NETWORK_EXECUTE`
+action against a real target requires, in this exact order:**
+
+1. Fresh human go-ahead immediately before dispatch — a prior go-ahead for
+   a different action, or an earlier point in the same session, does not
+   carry forward.
+2. Exactly one action is sent.
+3. No batching — multiple planned actions are never dispatched together
+   under a single go-ahead.
+4. No automatic next action — nothing in this worker (or Master) chains a
+   second `NETWORK_EXECUTE` action off the first without a new go-ahead.
+5. Immediate transcript/request-count review after the response or
+   failure — confirming exactly one underlying request was actually sent,
+   before anything else proceeds.
+6. Another fresh human go-ahead is required before any subsequent action —
+   step 1 repeats in full; there is no "approved for the rest of this
+   session" shortcut.
+
+This procedure exists precisely because "Live enforcement limitation"
+above is honest that reference tests cannot prove a live subagent is
+*physically incapable* of a second request — until Slice 2C closes that
+gap for real, a human reviewing every single action, one at a time, is the
+control that actually holds the one-request guarantee together. This
+worker's own `human-control-policy.md` model is not weakened by this
+procedure: it is an additional, execution-time discipline layered on top
+of, never a substitute for, `SAFETY_CHECKPOINT` and every other existing
+human-control requirement.
+
+### Actual HTTP client blocker for Slice 2C
+
+This is an explicit, deferred blocker on Slice 2C — **not** something this
+slice attempts, simulates, or claims to have verified. Before the first
+real request is ever sent against a real (even in-scope, authorized)
+target, Slice 2C must verify, against the **actual** HTTP client/tool that
+will be used (not the reference `SingleUseTransport`), that:
+
+- redirects truly do not auto-follow (a controlled redirect smoke test
+  against a target the researcher controls observes exactly one
+  underlying request, with the `3xx` response itself returned to the
+  caller rather than silently followed);
+- connect/read/overall timeouts are actually enforced by that client, not
+  merely modeled as constants in this document;
+- a response body read can genuinely be bounded (a streaming/bounded read
+  primitive exists and is used, not "read everything, then truncate the
+  in-memory copy");
+- exactly one request is observed end-to-end in that controlled redirect
+  smoke test — confirmed by an independent means of observing requests
+  (e.g. a controlled endpoint's own access log), not merely by this
+  worker's own bookkeeping.
+
+**This verification must happen before using that client against any real
+bounty/production target — never merely before "this worker's code looks
+done."** Slice 2B does not run this smoke test; it only documents that it
+is required and states exactly what it must confirm.
+
 ## Local reason codes — not canonical `status`/`block_reason` values
 
 Worker-local detail only, carried inside `observations`/`follow_up_required`,
@@ -1196,6 +1906,35 @@ variable resolved to nothing — both map to canonical `status: "BLOCKED"`,
 local codes may ever appear as the value of canonical `status` or
 `block_reason` themselves.
 
+Slice 2B additionally introduces `NETWORK_EXECUTE_UNSUPPORTED_CLASS` (a
+`NETWORK_EXECUTE` invocation named a canonical class outside
+`NETWORK_EXECUTE_CAPABLE_CLASSES` — every one of the 23 in this slice,
+since that set is empty), `NETWORK_ACTION_INVALID` (the harness's
+`NetworkAction` was missing a required field, used an unrecognized
+`method` outside `GET|HEAD|OPTIONS|POST`, used a `scheme` other than
+`HTTPS`, or carried a query/fragment embedded in `path`), `HOST_INVALID`
+(the planned host failed "Host validation hardening"), and
+`REDIRECT_DISABLE_UNVERIFIED` (the transport's `redirect_following_disabled`
+read anything other than exactly `True` — `false`, unknown, or any other
+truthy-but-not-`True` value) — reusing `PRINCIPAL_OWNERSHIP_UNPROVEN`,
+`THIRD_PARTY_IDENTITY_INVOLVED`, `CREDENTIAL_REFERENCE_MISSING`,
+`CREDENTIAL_REFERENCE_MALFORMED`, and `UNSUPPORTED_SECRET_TYPE` unchanged
+for the equivalent Slice 2B harness conditions on ownership and
+`credential_references`. There is no `SCHEME_DOWNGRADE_NOT_PLANNED`,
+`AUTOMATION_PERMISSION_NOT_ESTABLISHED`, or `CADENCE_GATE_NOT_SATISFIED`
+reason code in this slice: the first would imply an HTTP-downgrade path
+that does not exist (any non-`HTTPS` scheme is simply
+`NETWORK_ACTION_INVALID`), and the latter two would imply this worker
+checks automation-permission/cadence-gate status itself, which it
+deliberately does not — see "Canonical upstream gating provenance" and
+"Human control" under "Status: Slice 2B". `NETWORK_EXECUTE_NOT_AVAILABLE`
+keeps its exact Slice 2A meaning unchanged (an `execution_mode ==
+"NETWORK_EXECUTE"` value supplied to a `LOCAL_EXECUTE` invocation, which
+remains frozen, unmodified Slice 2A behavior) — it is not repurposed by
+Slice 2B's separate `mode: "NETWORK_EXECUTE"` dispatch path, which uses
+`NETWORK_EXECUTE_UNSUPPORTED_CLASS` instead, for the distinct reason that
+no class is network-capable rather than that the mode itself is refused.
+
 ## Canonical `WorkerResult` alignment
 
 ```json
@@ -1217,24 +1956,34 @@ local codes may ever appear as the value of canonical `status` or
 zero-network by definition. (Slice 2A additively introduces a second,
 also-zero-network mode, `LOCAL_EXECUTE` — see "Slice 2A requests_made"
 above; `requests_made` stays `[]` there too, by a separate but identically
-absolute rule.) `candidate_finding` is unconditionally `null` for `mode:
-"PLAN"` — this worker never tests anything in PLAN mode, so it can never
-produce one. (`candidate_finding` is likewise always `null` for
+absolute rule. Slice 2B additively introduces a third mode,
+`NETWORK_EXECUTE`, whose own per-`vulnerability_class` dispatch — see
+"Status: Slice 2B" above — also always produces `requests_made == []`,
+because `NETWORK_EXECUTE_CAPABLE_CLASSES` is empty and every class fails
+closed before any `NetworkAction`/transport is even constructed; the
+harness pieces capable of producing a non-empty `requests_made` entry are
+exercised only directly by the reference/test harness path, never through
+this per-class dispatch.) `candidate_finding` is unconditionally `null` for
+`mode: "PLAN"` — this worker never tests anything in PLAN mode, so it can
+never produce one. (`candidate_finding` is likewise always `null` for
 `LOCAL_EXECUTE` — see "Slice 2A candidate_finding structural rule" above —
 for a different reason: local claim comparison alone never proves a
-security-boundary failure.)
+security-boundary failure. `candidate_finding` is likewise always `null`
+for `NETWORK_EXECUTE` — see "`candidate_finding`" under "Status: Slice 2B"
+above.)
 
 `status`/`block_reason` mapping for `mode: "PLAN"` (canonical values only;
-`LOCAL_EXECUTE`'s own mapping is documented separately in the Slice 2A
-sections above and is not a modification of this one):
+`LOCAL_EXECUTE`'s and `NETWORK_EXECUTE`'s own mappings are documented
+separately in the Slice 2A/2B sections above and are not a modification of
+this one):
 
 - a plannable class with every requirement satisfied → `status: "OK"`,
   `block_reason: "NONE"`, the planned-test description in `observations`.
 - unrecognized/prohibited/misrouted `vulnerability_class` → `status:
   "BLOCKED"`, `block_reason: "INPUT"` (an unrecognized enum value, per
   `contracts.md`'s own definition of `INPUT`).
-- `mode` other than `"PLAN"` or `"LOCAL_EXECUTE"` → `status: "BLOCKED"`,
-  `block_reason: "SETUP"`, local `PLAN_ONLY_CAPABILITY`.
+- `mode` other than `"PLAN"`, `"LOCAL_EXECUTE"`, or `"NETWORK_EXECUTE"` →
+  `status: "BLOCKED"`, `block_reason: "SETUP"`, local `PLAN_ONLY_CAPABILITY`.
 - missing/unproven principal or client ownership (including a
   `provenance_reference` that isn't a valid structured reference), missing
   redirect ownership, a missing or malformed (non-`env:<KEY>`) credential
@@ -1373,6 +2122,100 @@ rule above, which still governs `mode: "PLAN"` unchanged):**
   discriminator, checkpoint eligibility, ownership, secret-type support,
   or any classification outcome — including which claim `scope_claim_name`
   reads) ever branches on `provider_type`'s value, identically to PLAN.
+
+**Slice 2B additions (`NETWORK_EXECUTE` mode only; none of these weaken any
+rule above, which still governs `mode: "PLAN"`/`"LOCAL_EXECUTE"` unchanged):**
+
+- `NETWORK_EXECUTE_CAPABLE_CLASSES` is always empty in this slice, so a
+  `NETWORK_EXECUTE` invocation naming *any* of this worker's 23 canonical
+  classes is always `BLOCKED`/`SETUP`/`NETWORK_EXECUTE_UNSUPPORTED_CLASS`,
+  zero requests — never guessed, never silently downgraded to a PLAN or
+  `LOCAL_EXECUTE` result, and never bypassed by a class that already has a
+  `LOCAL_EXECUTE` path.
+- `NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES` is always empty in this slice —
+  `candidate_finding` stays `null` for every `NETWORK_EXECUTE` result,
+  unconditionally.
+- The harness pieces (`NetworkAction` construction, host normalization,
+  `SingleUseTransport`, network preflight, and sanitized dispatch) are
+  never reachable through this worker's own per-`vulnerability_class`
+  dispatch while the capability set above stays empty — they exist to be
+  exercised directly by the reference/test harness path only.
+- The generic `scope_verdict`/`rule_permission_status`/`execution_status`/
+  `human_checkpoint` eligibility formula, plus the identical
+  principal-ownership/third-party-identity standard PLAN and
+  `LOCAL_EXECUTE` already hold to, apply unconditionally to the harness's
+  own preflight — no branch of any kind relaxes them for network activity.
+- `NETWORK_EXECUTE` never checks, establishes, or accepts a caller-supplied
+  assertion of automation permission or cadence-gate status itself —
+  neither is a canonical `WorkerInput` field this worker reads at all;
+  both being satisfied before dispatch is an upstream dispatch invariant
+  Master Orchestrator and `rate-limit-cadence-governor` are responsible
+  for, never something `NetworkAction`/`network_preflight` self-asserts
+  (see "Canonical upstream gating provenance").
+- A transport whose `redirect_following_disabled` reads anything other
+  than exactly `True` — `false`, unknown/absent, or any other
+  truthy-but-not-`True` value (`1`, `"true"`, `"yes"`, an arbitrary
+  object) — is always `BLOCKED`/`SETUP`/`REDIRECT_DISABLE_UNVERIFIED`,
+  checked before secret resolution or dispatch — `requests_made` stays
+  `[]`.
+- `NetworkAction` is immutable end-to-end after construction (frozen
+  dataclass, plus an immutable mapping and tuples for its nested
+  container fields) and never carries a canonical gating/authorization
+  field of its own (see "`NetworkAction` immutability" and "Canonical
+  upstream gating provenance" above) — a caller cannot mutate a validated
+  `NetworkAction` post-hoc, and cannot smuggle a self-asserted approval
+  through it.
+- The network harness's internal transport-layer result type structurally
+  cannot hold `candidate_finding` or any other finding-shaped field (see
+  "Transport result type" above) — this is enforced at load time, not
+  merely by every current branch happening to return `null`.
+- `SingleUseTransport.execute()` increments `attempts_used` before
+  performing its one simulated call, so a timeout, connection error,
+  malformed response, `429`, `5xx`, or `3xx` all consume the one-shot
+  budget identically to a success — there is no retry code path anywhere,
+  and a second `execute()` call always raises `TransportExhaustedError`,
+  never a network/semantic outcome.
+- A `3xx` response is terminal: it is recorded and classified, never
+  followed, and never used to construct a second `NetworkAction` or
+  request of any kind.
+- Sensitive query keys (`code`, `access_token`, `refresh_token`,
+  `id_token`, `client_secret`, `assertion`, `client_assertion`, `token`,
+  `session`, `password`) never persist a raw value, not even a
+  fingerprint; `state`/`nonce`/`code_challenge` persist only a full
+  SHA-256 fingerprint, never the raw value; `redirect_uri` persists only
+  presence/sha256/scheme/host classification, never its raw value (see
+  "Query audit safety"); only `client_id`, `response_type`, and `scope`
+  may persist a bounded raw value — every other query key is dropped by
+  omission (positive allowlist, never copy-then-strip). As
+  defense-in-depth, any query value that exactly equals an already-resolved
+  secret value is dropped regardless of its key name, even one not on the
+  sensitive-key list.
+- Header names are matched case-insensitively before classification, and
+  persisted header names use a positive allowlist, never a growing
+  blocklist. `Authorization`, `Cookie`, `Set-Cookie`,
+  `Proxy-Authorization`, and any API-key-/client-secret-bearing header
+  value are never persisted — at most a boolean "a protected header was
+  present" classification is.
+- Neither a raw request body nor a raw response body is ever persisted. A
+  request-body hash (`request_body_sha256`) is computed only for an
+  explicitly safe/non-secret `body_classification` — never for a
+  credential/secret/auth-bearing or unrecognized/missing one (see "Request
+  body hash safety"). A response-body hash is never computed at all in
+  this slice, for any content-type classification, including an
+  OAuth-shaped JSON/form response (see "Response body hash safety") —
+  only `body_length`/`response_length`, `response_truncated`, and a fixed
+  `content_type_classification` label are always available.
+- A transport exception's own text/arguments are never inspected,
+  formatted, or persisted into any `WorkerResult` field — only a fixed,
+  sanitized description is, identically to Slice 2A's JWT-decode exception
+  safety.
+- A response's `Location`/redirect target never mutates the planned
+  `NetworkAction.host` — the persisted `normalized_host` is always the one
+  that was planned before dispatch, never one derived from a response.
+- No decision in `NETWORK_EXECUTE` (class capability, preflight ordering,
+  host normalization, redirect handling, query/header/body redaction, or
+  status mapping) ever branches on `provider_type`'s value, identically to
+  PLAN and `LOCAL_EXECUTE`.
 
 ## Output
 

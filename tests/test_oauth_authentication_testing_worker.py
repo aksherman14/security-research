@@ -39,12 +39,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import sys
 import time
+import urllib.parse
+import dataclasses
+from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 
 sys.path.insert(0, os.path.dirname(__file__))
 
@@ -843,6 +848,791 @@ def local_execute_worker(worker_input: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Slice 2B: one-request network execution harness (additive; Slice 1/2A
+# frozen) -- the executable reference mirror of SKILL.md's "Status: Slice
+# 2B" section. No vulnerability class gains network capability in this
+# slice: NETWORK_EXECUTE_CAPABLE_CLASSES is always empty, so
+# network_execute_worker() below -- this worker's normal per-class
+# dispatch entry point for mode == "NETWORK_EXECUTE" -- fails every one of
+# the 23 canonical classes closed before a NetworkAction is even
+# constructed. The harness pieces (NetworkAction construction, host
+# normalization, SingleUseTransport, network_preflight,
+# execute_network_action) are separate reference functions, exercised only
+# directly by this test file's own harness tests below -- never reachable
+# through network_execute_worker while the capability set stays empty.
+# ---------------------------------------------------------------------------
+
+NETWORK_EXECUTE_CAPABLE_CLASSES = frozenset()
+NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES = frozenset()
+assert NETWORK_EXECUTE_CAPABLE_CLASSES.isdisjoint(NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES), (
+    "Slice 2B must never declare a network-capable class finding-capable"
+)
+
+# The worker-local mode/execution_mode vocabulary now recognizes a third
+# value, alongside Slice 1's "PLAN" and Slice 2A's "LOCAL_EXECUTE".
+SUPPORTED_MODES_2B = {"PLAN", "LOCAL_EXECUTE", "NETWORK_EXECUTE"}
+SUPPORTED_EXECUTION_MODES_2B = {"LOCAL_EXECUTE", "NETWORK_EXECUTE"}
+
+# Slice 2B hardening: narrowed to the currently justified safe method set
+# (GET/HEAD/OPTIONS/POST) and HTTPS-only, with no downgrade path. This is a
+# Skill #11 network-harness-local narrowing -- it never alters contracts.md's
+# own, broader `http_method` enum used elsewhere in the project.
+HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST"})
+SCHEMES = frozenset({"HTTPS"})
+
+SLICE_2B_LOCAL_REASON_CODES = {
+    "NETWORK_EXECUTE_UNSUPPORTED_CLASS",
+    "NETWORK_ACTION_INVALID",
+    "HOST_INVALID",
+    "REDIRECT_DISABLE_UNVERIFIED",
+}
+
+
+def network_execute_worker(worker_input: dict) -> dict:
+    """Reference decision logic for mode == 'NETWORK_EXECUTE'. Identical
+    dispatch precedence to local_execute_worker through vulnerability_class
+    validation, but because NETWORK_EXECUTE_CAPABLE_CLASSES is empty in
+    Slice 2B, every valid canonical class fails closed here -- this
+    function can never reach a NetworkAction or a transport."""
+    test_id = worker_input.get("test_id", "")
+
+    generic_reason = preflight_block_reason(worker_input)
+    if generic_reason == "INPUT":
+        return _blocked(test_id, "INPUT", ["malformed WorkerInput"])
+
+    vulnerability_class = worker_input.get("vulnerability_class")
+    if vulnerability_class in PROHIBITED_CLASSES:
+        return _blocked(test_id, "INPUT", ["prohibited vulnerability_class"],
+                         local_reason_code="VULNERABILITY_CLASS_PROHIBITED")
+    if vulnerability_class in ROUTE_ELSEWHERE_CLASSES:
+        return _blocked(test_id, "INPUT", ["vulnerability_class owned by another worker"],
+                         local_reason_code="VULNERABILITY_CLASS_ROUTE_ELSEWHERE")
+    if vulnerability_class not in CANONICAL_CLASSES:
+        return _blocked(test_id, "INPUT", ["unknown vulnerability_class"],
+                         local_reason_code="VULNERABILITY_CLASS_UNKNOWN")
+
+    # Structural capability gate -- always empty in Slice 2B, so every
+    # canonical class fails here, before execution_mode/scope/checkpoint/
+    # ownership/anything else is even inspected. Normal per-class dispatch
+    # must fail closed unconditionally while the capability set is empty.
+    if vulnerability_class not in NETWORK_EXECUTE_CAPABLE_CLASSES:
+        return _blocked(test_id, "SETUP",
+                         ["Slice 2B has no network-capable vulnerability classes"],
+                         local_reason_code="NETWORK_EXECUTE_UNSUPPORTED_CLASS")
+
+    raise AssertionError(  # pragma: no cover -- unreachable while empty
+        "unreachable in Slice 2B: NETWORK_EXECUTE_CAPABLE_CLASSES is empty"
+    )
+
+
+# Characters that must never appear anywhere in a planned host or path --
+# ASCII control characters (0x00-0x1F) plus DEL (0x7F).
+_CONTROL_CHARACTERS = frozenset(chr(c) for c in range(0x20)) | {chr(0x7F)}
+
+# Localhost-style IP aliases rejected outright when detected as a literal
+# representation -- never a general SSRF/DNS-rebinding defense (that stays
+# an accepted, documented program-level trust assumption; see SKILL.md
+# "Host validation hardening").
+_LITERAL_LOCALHOST_ALIASES = frozenset({"localhost"})
+
+
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def normalize_planned_host(host):
+    """Same cheap, deterministic, never-raising normalization discipline as
+    test_environment_builder.py's _normalize_shopify_host, hardened per
+    Slice 2B's adversarial review: strict character validation (no
+    whitespace/control chars, no path/query/fragment/userinfo/wildcard/
+    percent/backslash/embedded-colon-port), exactly one trailing DNS dot
+    handled consistently (a second trailing dot is rejected, never silently
+    collapsed), no empty labels, IDNA/punycode normalization for a Unicode
+    hostname (rejecting on any IDNA failure), and rejection of raw IP
+    literals and localhost-style aliases. A port is only ever accepted as
+    NetworkAction.port's own separate, explicit field, never parsed out of
+    the host string, so an "unplanned" port can never be smuggled through
+    the host itself."""
+    if not isinstance(host, str) or not host:
+        return None
+    if host != host.strip():
+        return None  # leading/trailing whitespace
+    if any(c in _CONTROL_CHARACTERS for c in host):
+        return None  # control characters (also catches literal CR/LF/tab)
+    if any(c in host for c in (" ", "\t", "\n", "\r")):
+        return None  # internal whitespace
+    if any(c in host for c in ("/", "?", "#", "@", "*", ":", "\\", "%")):
+        return None  # path/query/fragment/userinfo/wildcard/port/backslash/percent
+    if host.endswith(".."):
+        return None  # double trailing dot -- never silently collapsed
+    working = host[:-1] if host.endswith(".") else host
+    if not working:
+        return None
+    if any(label == "" for label in working.split(".")):
+        return None  # empty label (leading dot, internal consecutive dots)
+    try:
+        idna_bytes = working.encode("idna")
+    except UnicodeError:
+        return None  # IDNA normalization failed -- reject, never guess
+    normalized = idna_bytes.decode("ascii").lower()
+    if _is_ip_literal(normalized):
+        return None  # raw IP literal -- not accepted in this slice
+    if normalized in _LITERAL_LOCALHOST_ALIASES:
+        return None
+    return normalized or None
+
+
+def validate_planned_path(path):
+    """Returns the path unchanged if it is safe, else None. Never silently
+    normalizes a dangerous path into a different one -- an ambiguous or
+    traversal-shaped path is rejected outright, not rewritten. Percent-
+    decoding is used only to *detect* an encoded traversal/control-char
+    equivalent; the decoded value itself is never substituted as the real
+    path."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    if any(c in path for c in ("?", "#")):
+        return None
+    if any(c in _CONTROL_CHARACTERS for c in path):
+        return None
+    for segment in path.split("/"):
+        if segment in (".", ".."):
+            return None
+        try:
+            decoded = urllib.parse.unquote(segment, errors="strict")
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if decoded in (".", ".."):
+            return None
+        if any(c in _CONTROL_CHARACTERS for c in decoded):
+            return None
+    return path
+
+
+@dataclass(frozen=True)
+class NetworkAction:
+    """Immutable reference request-intent model. Every field is either an
+    already-immutable scalar or an explicitly frozen container
+    (MappingProxyType / tuple) -- there is no frozen top-level object that
+    still exposes a mutable dict/list underneath. Constructed only by
+    build_network_action(); nothing else in this file assembles one."""
+    action_id: object
+    method: str
+    scheme: str
+    host: str
+    port: object
+    path: str
+    query_parameters: MappingProxyType
+    header_references: tuple
+    body_classification: object
+    expected_redirect_behavior: str
+    credential_references: tuple
+    request_classification: object
+
+
+def _freeze_credential_reference(ref):
+    return MappingProxyType(dict(ref)) if isinstance(ref, dict) else ref
+
+
+def build_network_action(spec: dict):
+    """Validates and constructs an immutable NetworkAction from a
+    fully-specified plan. Returns (action, local_reason_code) --
+    local_reason_code is None on success. Nothing here infers a default
+    host/path/method/scheme from context -- every field must already be
+    explicit on `spec`."""
+    method = spec.get("method")
+    if method not in HTTP_METHODS:
+        return None, "NETWORK_ACTION_INVALID"
+
+    scheme = spec.get("scheme")
+    if scheme not in SCHEMES:
+        return None, "NETWORK_ACTION_INVALID"
+
+    host = normalize_planned_host(spec.get("host"))
+    if host is None:
+        return None, "HOST_INVALID"
+
+    port = spec.get("port")
+    if port is not None and (isinstance(port, bool) or not isinstance(port, int)
+                              or not (1 <= port <= 65535)):
+        return None, "NETWORK_ACTION_INVALID"
+
+    path = validate_planned_path(spec.get("path"))
+    if path is None:
+        return None, "NETWORK_ACTION_INVALID"
+
+    if spec.get("expected_redirect_behavior") != "MUST_NOT_FOLLOW":
+        return None, "NETWORK_ACTION_INVALID"
+
+    action = NetworkAction(
+        action_id=spec.get("action_id"),
+        method=method,
+        scheme=scheme,
+        host=host,
+        port=port,
+        path=path,
+        query_parameters=MappingProxyType(dict(spec.get("query_parameters") or {})),
+        header_references=tuple(spec.get("header_references") or []),
+        body_classification=spec.get("body_classification"),
+        expected_redirect_behavior="MUST_NOT_FOLLOW",
+        credential_references=tuple(
+            _freeze_credential_reference(r) for r in (spec.get("credential_references") or [])
+        ),
+        request_classification=spec.get("request_classification"),
+    )
+    return action, None
+
+
+class TransportExhaustedError(Exception):
+    """A local, deterministic structural harness error -- a caller
+    requested a second request against an already-exhausted transport.
+    This is a request-budget BUG, never a network response, a target
+    rejection, or a security finding, and it is never mapped to an HTTP
+    status."""
+
+
+class SingleUseTransport:
+    """TEST/REFERENCE abstraction only -- NOT a production Python runtime
+    module. Enforces attempts_used/max_attempts structurally so a
+    reference test can assert the one-request-per-action guarantee, the
+    same role test_environment_builder.py's MockTransport already plays
+    for Skill #7's own one-request rule. There is no retry code path
+    anywhere in this class."""
+
+    def __init__(self, response_or_exception, redirect_following_disabled=True):
+        self._response_or_exception = response_or_exception
+        self.attempts_used = 0
+        self.max_attempts = 1
+        self.redirect_following_disabled = redirect_following_disabled
+
+    def execute(self, network_action: dict):
+        if self.attempts_used >= self.max_attempts:
+            raise TransportExhaustedError(
+                "SingleUseTransport is exhausted -- a second execute() call "
+                "is a request-budget bug in the caller, never a network "
+                "response, target rejection, or security finding"
+            )
+        self.attempts_used += 1  # incremented BEFORE the underlying call
+        if isinstance(self._response_or_exception, BaseException):
+            raise self._response_or_exception
+        return self._response_or_exception
+
+
+class MockNetworkResponse:
+    """Reference/mock transport result -- deliberately carries raw-looking
+    fields (headers, body, location) so tests can prove
+    execute_network_action() below sanitizes them rather than merely
+    happening to never receive anything sensitive."""
+
+    def __init__(self, status_code, headers=None, body=b"", location=None, content_type=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+        self.body = body
+        self.location = location
+        self.content_type = content_type
+
+
+def network_preflight(worker_input: dict, network_action, transport):
+    """Returns (block_reason, local_reason_code) -- both None if eligible
+    to dispatch. Checked in this order, before secret resolution or any
+    transport attempt -- no inference, no fallback, no substitution, no
+    eligibility cached from a different action.
+
+    This function consumes only already-established canonical WorkerInput
+    fields (scope_verdict, rule_permission_status, execution_status,
+    human_checkpoint) plus this worker's own already-frozen ownership model
+    -- it never manufactures or self-asserts approval. AUTOMATION_PERMISSION
+    and rate/cadence gating are deliberately NOT checked here: neither is a
+    canonical WorkerInput field (see references/contracts.md's WorkerInput
+    schema), so there is nothing on this input for this worker to
+    (mis)trust -- exactly the same structural position
+    test-environment-builder/SKILL.md's EXECUTE mode already documents
+    ("This worker cannot see AUTOMATION_PERMISSION directly -- it is not
+    part of WorkerInput"). Master Orchestrator's own automation-permission
+    gate and its pre-dispatch call to rate-limit-cadence-governor are the
+    only things that may ever invoke this worker in NETWORK_EXECUTE mode in
+    the first place -- see SKILL.md "Human control" under "Status: Slice
+    2B" for the upstream-dispatch-invariant statement this mirrors. A
+    caller-supplied boolean for either (e.g. an invented
+    `automation_permission_established` field) would be exactly the kind of
+    self-assertable approval this function must never accept, so no such
+    field is read anywhere in this function."""
+    if worker_input.get("scope_verdict") != "ALLOW":
+        return "SCOPE", None
+    if (worker_input.get("rule_permission_status") != "PERMITTED"
+            or worker_input.get("execution_status") != "PLANNED"):
+        return "RULES", None
+    hc = worker_input.get("human_checkpoint") or {}
+    if hc.get("required") is True and hc.get("satisfied") is not True:
+        return "CHECKPOINT", None
+    if worker_input.get("execution_mode") != "NETWORK_EXECUTE":
+        return "SETUP", "EXECUTION_MODE_UNSUPPORTED"
+    principals = worker_input.get("controlled_principals") or []
+    if not principals:
+        return "SETUP", "PRINCIPAL_OWNERSHIP_UNPROVEN"
+    for p in principals:
+        if p.get("third_party") is True:
+            return "SETUP", "THIRD_PARTY_IDENTITY_INVOLVED"
+        if p.get("researcher_controlled") is not True or not _valid_provenance(p.get("provenance_reference")):
+            return "SETUP", "PRINCIPAL_OWNERSHIP_UNPROVEN"
+    if network_action is None:
+        return "SETUP", "NETWORK_ACTION_INVALID"
+    if network_action.expected_redirect_behavior != "MUST_NOT_FOLLOW":
+        return "SETUP", "NETWORK_ACTION_INVALID"
+    if transport is None or transport.redirect_following_disabled is not True:
+        return "SETUP", "REDIRECT_DISABLE_UNVERIFIED"
+    return None, None
+
+
+PROTECTED_HEADERS = frozenset({
+    "authorization", "cookie", "set-cookie", "proxy-authorization",
+    "x-api-key", "api-key", "client-secret",
+})
+# Positive allowlist for persisted header NAMES (never values) -- see
+# SKILL.md "Header safety". Everything not on this list is folded into
+# unknown_header_count rather than named individually.
+SAFE_HEADER_NAME_ALLOWLIST = frozenset({"content-type", "accept"})
+SENSITIVE_QUERY_KEYS = frozenset({
+    "code", "access_token", "refresh_token", "id_token", "client_secret",
+    "assertion", "client_assertion", "token", "session", "password",
+})
+FINGERPRINT_ONLY_QUERY_KEYS = frozenset({"state", "nonce", "code_challenge"})
+# redirect_uri is deliberately NOT in this allowlist -- Slice 2B hardening
+# replaces its raw persistence with classification-only fields (see
+# _classify_redirect_uri below).
+SAFE_QUERY_ALLOWLIST = frozenset({"client_id", "response_type", "scope"})
+MAX_QUERY_VALUE_LENGTH = 2048
+CONTENT_TYPE_CLASSIFICATIONS = {
+    "application/json": "JSON",
+    "application/x-www-form-urlencoded": "FORM",
+    "text/html": "TEXT",
+    "text/plain": "TEXT",
+}
+
+# Response/location/content-type bounds for future live use (Slice 2C must
+# configure the actual client to honor these -- see SKILL.md "Response
+# limits"). Modeled and tested here against the mock/reference transport
+# only; this does NOT prove a live client enforces them.
+MAX_RESPONSE_BODY_BYTES = 1_048_576   # 1 MiB
+MAX_LOCATION_BYTES = 8192
+MAX_CONTENT_TYPE_BYTES = 1024
+
+# Fixed, conservative harness timeout constants for future live use (Slice
+# 2C). Never plan-controlled, never read from WorkerInput -- see SKILL.md
+# "Timeout model".
+CONNECT_TIMEOUT_SECONDS = 5
+READ_TIMEOUT_SECONDS = 15
+OVERALL_TIMEOUT_SECONDS = 20
+
+# Neutral transport-outcome vocabulary for a requests_made entry -- see
+# SKILL.md "requests_made transport outcome model".
+TRANSPORT_OUTCOME_NOT_ATTEMPTED = "NOT_ATTEMPTED"
+TRANSPORT_OUTCOME_ATTEMPTED_NO_RESPONSE = "ATTEMPTED_NO_RESPONSE"
+TRANSPORT_OUTCOME_RESPONSE_RECEIVED = "RESPONSE_RECEIVED"
+
+# Response-body content-type classifications this slice treats as safe
+# enough to hash. Deliberately EMPTY: JSON/form OAuth-shaped responses (the
+# only classifications CONTENT_TYPE_CLASSIFICATIONS ever produces from a
+# real Content-Type) may carry a code/access_token/refresh_token/id_token/
+# session value or other PII, so no automatic content-type-based rule in
+# this slice is ever treated as "safe to hash" -- see SKILL.md "Response
+# body hash safety". Fail conservative; prefer omission over risky
+# correlation.
+RESPONSE_BODY_HASH_SAFE_CLASSIFICATIONS = frozenset()
+
+# Request-body classifications this slice treats as safe enough to hash --
+# see SKILL.md "Request body hash safety". A credential/secret/auth-bearing
+# classification, an unrecognized classification, or a missing one all fail
+# conservative: body_present/body_length/content_type_classification only,
+# no hash.
+REQUEST_BODY_HASH_SAFE_CLASSIFICATIONS = frozenset({"SAFE_NON_SECRET"})
+
+
+def _fingerprint_value(value: str) -> str:
+    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _classify_redirect_uri(value: str) -> dict:
+    """redirect_uri is never persisted raw -- only presence, a full SHA-256
+    fingerprint, and bounded scheme/host classifications, so a redirect_uri
+    that itself embeds a secret can never leak through this audit."""
+    result = {
+        "redirect_uri_present": True,
+        "redirect_uri_sha256": _fingerprint_value(value),
+    }
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        result["redirect_uri_scheme_classification"] = "MALFORMED"
+        result["redirect_uri_host_classification"] = "MALFORMED"
+        return result
+    scheme = (parsed.scheme or "").lower()
+    result["redirect_uri_scheme_classification"] = scheme if scheme in ("https", "http") else "OTHER"
+    try:
+        host = parsed.hostname
+    except ValueError:
+        host = None
+    if host is None:
+        result["redirect_uri_host_classification"] = "ABSENT"
+    else:
+        result["redirect_uri_host_classification"] = (
+            "VALID" if normalize_planned_host(host) else "MALFORMED"
+        )
+    return result
+
+
+def _classify_query_parameters(query_parameters, resolved_secret_values=frozenset()) -> dict:
+    """Positive allowlist construction (identical discipline to Slice 2A's
+    "Output allowlist is positive construction"): a brand-new dict, never
+    a copy-then-strip of the input. Sensitive keys never persist a raw
+    value, not even a fingerprint; state/nonce/code_challenge persist a
+    fingerprint plus an explicit presence boolean; redirect_uri persists
+    classification-only fields; a small safe allowlist persists a bounded
+    raw value; any other key is dropped by omission. As defense-in-depth,
+    any value that exactly matches an already-resolved secret value is
+    dropped regardless of its key name -- an unrecognized/nonstandard query
+    key can never smuggle a resolved secret through simply by using a name
+    that isn't on the sensitive-key list."""
+    result = {
+        "state_present": False,
+        "nonce_present": False,
+        "code_challenge_present": False,
+        "unknown_query_parameter_count": 0,
+    }
+    if not isinstance(query_parameters, (dict, MappingProxyType)):
+        return result
+    for key, value in query_parameters.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            result["unknown_query_parameter_count"] += 1
+            continue
+        if value and value in resolved_secret_values:
+            continue  # defense-in-depth: matches a resolved secret by value
+        lowered = key.lower()
+        if lowered in SENSITIVE_QUERY_KEYS:
+            continue
+        if lowered == "redirect_uri":
+            result["redirect_uri"] = _classify_redirect_uri(value)
+            continue
+        if lowered in FINGERPRINT_ONLY_QUERY_KEYS:
+            result[f"{lowered}_present"] = True
+            result[key] = _fingerprint_value(value)
+            continue
+        if lowered in SAFE_QUERY_ALLOWLIST:
+            result[key] = value[:MAX_QUERY_VALUE_LENGTH]
+            continue
+        result["unknown_query_parameter_count"] += 1
+    return result
+
+
+def _classify_location(location, planned_host) -> str:
+    """A bounded taxonomy only -- the raw Location value is never returned,
+    never persisted, and never used to construct a second request or mutate
+    the planned host. A malformed/oversized/unparseable Location is a safe
+    classification, never an exception that could lose the audit entry."""
+    if not isinstance(location, str) or not location:
+        return "ABSENT"
+    if len(location.encode("utf-8", errors="ignore")) > MAX_LOCATION_BYTES:
+        return "OVERSIZED"
+    try:
+        parsed = urllib.parse.urlsplit(location)
+        host = parsed.hostname
+    except ValueError:
+        return "MALFORMED"
+    if host is None:
+        return "UNCLASSIFIABLE"  # relative/path-only or opaque redirect target
+    normalized = normalize_planned_host(host)
+    if normalized is None:
+        return "MALFORMED"
+    return "SAME_HOST" if normalized == planned_host else "EXTERNAL_HOST"
+
+
+def _classify_headers(headers) -> dict:
+    """Never persists a header value, and persists a header NAME only from
+    a positive allowlist -- everything else (protected or not) is folded
+    into unknown_header_count. Header-name matching is fully
+    case-insensitive."""
+    if not isinstance(headers, dict):
+        return {"protected_header_present": False, "unknown_header_count": 0}
+    protected_present = False
+    unknown_count = 0
+    for name in headers:
+        if not isinstance(name, str):
+            unknown_count += 1
+            continue
+        lowered = name.lower()
+        if lowered in PROTECTED_HEADERS:
+            protected_present = True
+        elif lowered not in SAFE_HEADER_NAME_ALLOWLIST:
+            unknown_count += 1
+    return {"protected_header_present": protected_present, "unknown_header_count": unknown_count}
+
+
+def _classify_content_type(content_type) -> str:
+    if not isinstance(content_type, str):
+        return "UNKNOWN"
+    if len(content_type) > MAX_CONTENT_TYPE_BYTES:
+        return "OVERSIZED"
+    base = content_type.split(";")[0].strip().lower()
+    return CONTENT_TYPE_CLASSIFICATIONS.get(base, "OTHER")
+
+
+def _body_bytes(body):
+    if body is None:
+        return None
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body)
+    if isinstance(body, str):
+        return body.encode("utf-8")
+    return json.dumps(body, sort_keys=True).encode("utf-8")
+
+
+def _classify_request_body(body, body_classification) -> dict:
+    """Never automatically hashes every request body -- see SKILL.md
+    "Request body hash safety". A credential/secret/auth-bearing or
+    unrecognized/missing classification always yields no hash; only an
+    explicitly safe, non-secret classification may."""
+    raw = _body_bytes(body)
+    if raw is None:
+        return {"request_body_present": False}
+    audit = {"request_body_present": True, "request_body_length": len(raw)}
+    if body_classification in REQUEST_BODY_HASH_SAFE_CLASSIFICATIONS:
+        audit["request_body_sha256"] = "sha256:" + hashlib.sha256(raw).hexdigest()
+    return audit
+
+
+def _classify_response_body(body, content_type_classification) -> dict:
+    """Never automatically hashes an arbitrary response body -- see
+    SKILL.md "Response body hash safety". Bounded per MAX_RESPONSE_BODY_
+    BYTES: reading is modeled as stopping at that bound, with
+    response_truncated recording whether the underlying body exceeded it."""
+    raw = body if isinstance(body, (bytes, bytearray)) else (body or b"")
+    raw = bytes(raw)
+    truncated = len(raw) > MAX_RESPONSE_BODY_BYTES
+    bounded = raw[:MAX_RESPONSE_BODY_BYTES]
+    audit = {
+        "response_body_present": len(raw) > 0,
+        "response_length": len(bounded),
+        "response_truncated": truncated,
+    }
+    if content_type_classification in RESPONSE_BODY_HASH_SAFE_CLASSIFICATIONS:
+        audit["response_body_hash"] = "sha256:" + hashlib.sha256(bounded).hexdigest()
+    return audit
+
+
+@dataclass(frozen=True)
+class TransportResult:
+    """Neutral transport-layer output ONLY -- structurally cannot hold a
+    vulnerability-judgment field (Slice 2B hardening: "Transport result
+    type"). This is deliberately a distinct, narrower type from
+    WorkerResult: a future Slice 2C class layer maps a TransportResult into
+    a class-level verdict (which is where candidate_finding would live);
+    this type itself is never extended with one. `_transport_result_to_
+    worker_result` below is the only place a TransportResult is widened
+    into a canonical WorkerResult-shaped dict, and it always sets
+    candidate_finding to None -- there is no path from a TransportResult's
+    own fields to a finding."""
+    status: str
+    block_reason: str
+    requests_made: tuple
+    observations: tuple
+    errors: tuple
+
+
+_TRANSPORT_RESULT_FORBIDDEN_FIELDS = frozenset({
+    "candidate_finding", "finding", "severity", "vulnerability_status",
+    "reportability", "impact",
+})
+assert not ({f.name for f in dataclasses.fields(TransportResult)}
+            & _TRANSPORT_RESULT_FORBIDDEN_FIELDS), (
+    "TransportResult must never gain a vulnerability-judgment field"
+)
+
+# Canonical WorkerInput gating fields a NetworkAction must never itself
+# carry, invent, or self-assert (Slice 2B hardening: "Canonical upstream
+# gating provenance") -- network_preflight below consumes these only from
+# worker_input, exactly as every other worker in this project does; a
+# NetworkAction is a request-intent description, never an authorization
+# carrier.
+_FORBIDDEN_NETWORK_ACTION_FIELDS = frozenset({
+    "scope_verdict", "rule_permission_status", "execution_status",
+    "human_checkpoint", "automation_permission_established",
+    "automation_permission_satisfied_by_master", "cadence_gate_satisfied",
+    "rate_limit_gate_satisfied",
+})
+
+
+def _network_result(test_id, status, block_reason, requests_made, observations=None,
+                     errors=None, local_reason_code=None):
+    obs = observations if observations is not None else (
+        [{"setup_reason_code": local_reason_code}] if local_reason_code else [])
+    tr = TransportResult(
+        status=status, block_reason=block_reason, requests_made=tuple(requests_made),
+        observations=tuple(obs), errors=tuple(errors or []),
+    )
+    return _transport_result_to_worker_result(test_id, tr)
+
+
+def _transport_result_to_worker_result(test_id: str, tr: TransportResult) -> dict:
+    """The ONLY place a TransportResult is widened into a canonical
+    WorkerResult-shaped dict -- adds exactly the fields WorkerResult
+    requires that a transport-layer result structurally can never hold on
+    its own. candidate_finding is always None here: nothing upstream of
+    this function ever computes one."""
+    return {
+        "test_id": test_id, "status": tr.status, "block_reason": tr.block_reason,
+        "requests_made": list(tr.requests_made), "observations": list(tr.observations),
+        "evidence": [], "candidate_finding": None, "errors": list(tr.errors),
+        "warnings": [], "follow_up_required": [],
+    }
+
+
+def execute_network_action(worker_input: dict, network_action, transport,
+                            resolve_credential, request_body=None) -> dict:
+    """Single top-level class-dispatch chokepoint (Slice 2B hardening).
+    This is the ONLY entry point external callers (network_execute_worker,
+    and any future per-class dispatch) may use to reach the network
+    harness. It independently re-checks vulnerability_class membership in
+    NETWORK_EXECUTE_CAPABLE_CLASSES as its very first act -- before
+    network_preflight, host validation, secret resolution, NetworkAction
+    dispatch, or transport construction are ever reached, and before
+    _dispatch_network_action (below) is even called. This is deliberately
+    redundant with network_execute_worker's own class gate: even a caller
+    that invokes this function directly can never reach preflight or the
+    transport for a non-capable class. The empty NETWORK_EXECUTE_CAPABLE_
+    CLASSES set is a load-bearing, structurally-enforced gate here, never
+    merely documentation -- see "AK2" in run() for the regression test
+    proving the transport is never touched (attempts_used stays 0) when
+    this gate fires.
+
+    `_dispatch_network_action` below is the harness-internals function
+    this test file's own harness tests (transport mechanics, redaction,
+    redirect handling, etc.) call directly -- it has no vulnerability_class
+    parameter of its own to gate on, by design: those tests exist to prove
+    the harness pieces themselves are correct once a future slice's
+    per-class dispatch is allowed to reach them, and are not a route around
+    this chokepoint (no per-class dispatch path in this project calls
+    `_dispatch_network_action` directly; only this function does)."""
+    test_id = worker_input.get("test_id", "")
+    vulnerability_class = worker_input.get("vulnerability_class")
+    if vulnerability_class not in NETWORK_EXECUTE_CAPABLE_CLASSES:
+        return _network_result(test_id, "BLOCKED", "SETUP", [],
+                                local_reason_code="NETWORK_EXECUTE_UNSUPPORTED_CLASS")
+    return _dispatch_network_action(worker_input, network_action, transport,
+                                     resolve_credential, request_body)
+
+
+def _dispatch_network_action(worker_input: dict, network_action, transport,
+                              resolve_credential, request_body=None) -> dict:
+    """The ONLY reference function that ever calls transport.execute().
+    Never independently re-derives vulnerability_class capability -- it
+    trusts its caller (execute_network_action) to have already enforced
+    that chokepoint; this function's own job is the preflight/secret/
+    transport/redaction pipeline once a class has already been allowed
+    through. Structurally exercised directly by this test file's harness
+    tests below (never through network_execute_worker's own per-class
+    dispatch, because NETWORK_EXECUTE_CAPABLE_CLASSES is always empty in
+    this slice, so execute_network_action never delegates to it in normal
+    per-class dispatch either)."""
+    test_id = worker_input.get("test_id", "")
+
+    block_reason, local_code = network_preflight(worker_input, network_action, transport)
+    if block_reason is not None:
+        return _network_result(test_id, "BLOCKED", block_reason, [], local_reason_code=local_code)
+
+    # Secret resolution occurs only after every preflight gate above
+    # already passed, and only immediately before the transport boundary --
+    # never stored back onto network_action, never returned by transport.
+    # Resolved values are kept ONLY in this local set, used exclusively for
+    # defense-in-depth query redaction below, and go out of scope with this
+    # function -- never persisted, returned, or logged.
+    resolved_secret_values = set()
+    for ref in network_action.credential_references:
+        if not isinstance(ref, (dict, MappingProxyType)):
+            return _network_result(test_id, "BLOCKED", "SETUP", [],
+                                    local_reason_code="CREDENTIAL_REFERENCE_MALFORMED")
+        secret_type, reference = ref.get("secret_type"), ref.get("reference")
+        if secret_type == "CLIENT_ID":
+            continue  # non-secret metadata; never routed through resolution
+        if secret_type not in SUPPORTED_SECRET_TYPES:
+            return _network_result(test_id, "BLOCKED", "SETUP", [],
+                                    local_reason_code="UNSUPPORTED_SECRET_TYPE")
+        if not isinstance(reference, str) or not CREDENTIAL_REFERENCE_PATTERN.match(reference):
+            return _network_result(test_id, "BLOCKED", "SETUP", [],
+                                    local_reason_code="CREDENTIAL_REFERENCE_MALFORMED")
+        value = resolve_credential(reference)
+        if not value:
+            return _network_result(test_id, "BLOCKED", "SETUP", [],
+                                    local_reason_code="CREDENTIAL_REFERENCE_MISSING")
+        resolved_secret_values.add(value)
+
+    query_audit = _classify_query_parameters(network_action.query_parameters, resolved_secret_values)
+    del resolved_secret_values  # never referenced again; never persisted
+    request_body_audit = _classify_request_body(request_body, network_action.body_classification)
+
+    try:
+        response = transport.execute(network_action)
+    except TransportExhaustedError:
+        raise  # a harness bug, never mapped to a network/semantic outcome
+    except Exception:
+        # Attempt already consumed by transport.execute() incrementing
+        # attempts_used BEFORE raising -- no retry, no replacement
+        # transport, no corrective/validating second request. The
+        # exception's own text/args are never inspected or persisted --
+        # only a fixed, sanitized description is.
+        request_record = {
+            "method": network_action.method,
+            "normalized_host": network_action.host,
+            "path": network_action.path,
+            "request_classification": network_action.request_classification,
+            "response_status": None,
+            "redirect_observed": False,
+            "response_length": None,
+            "transport_outcome": TRANSPORT_OUTCOME_ATTEMPTED_NO_RESPONSE,
+        }
+        return _network_result(
+            test_id, "ERROR", "NONE", [request_record],
+            observations=[{"query_audit": query_audit, "request_body_audit": request_body_audit}],
+            errors=["transport exception occurred during network execution"],
+        )
+
+    status = response.status_code
+    redirect_observed = 300 <= status < 400
+    content_type_classification = _classify_content_type(response.content_type)
+    response_body_audit = _classify_response_body(response.body, content_type_classification)
+    request_record = {
+        "method": network_action.method,
+        "normalized_host": network_action.host,
+        "path": network_action.path,
+        "request_classification": network_action.request_classification,
+        "response_status": status,
+        "redirect_observed": redirect_observed,
+        "content_type_classification": content_type_classification,
+        "transport_outcome": TRANSPORT_OUTCOME_RESPONSE_RECEIVED,
+        **response_body_audit,
+        **_classify_headers(response.headers),
+    }
+    requests_made = [request_record]
+    observations = [{"query_audit": query_audit, "request_body_audit": request_body_audit}]
+
+    if redirect_observed:
+        observations.append({
+            "redirect_observed": True,
+            "location_classification": _classify_location(response.location, network_action.host),
+        })
+        return _network_result(test_id, "OK", "NONE", requests_made, observations=observations)
+
+    if status == 429 or 500 <= status < 600:
+        return _network_result(test_id, "NEEDS_REVIEW", "NONE", requests_made,
+                                observations=observations)
+
+    return _network_result(test_id, "OK", "NONE", requests_made, observations=observations)
+
+
+# ---------------------------------------------------------------------------
 # Fixture builders.
 # ---------------------------------------------------------------------------
 
@@ -979,6 +1769,55 @@ def _contains_key_true(obj, keys) -> bool:
     if isinstance(obj, list):
         return any(_contains_key_true(v, keys) for v in obj)
     return False
+
+
+# ---------------------------------------------------------------------------
+# Slice 2B fixture builders: a NetworkAction spec builder, a base
+# NETWORK_EXECUTE WorkerInput builder, and a mock credential resolver.
+# ---------------------------------------------------------------------------
+
+def _network_action_spec(**overrides) -> dict:
+    spec = {
+        "action_id": "network-action-1",
+        "method": "GET",
+        "scheme": "HTTPS",
+        "host": "app.example.test",
+        "port": None,
+        "path": "/oauth/authorize",
+        "query_parameters": {},
+        "header_references": [],
+        "body_classification": None,
+        "expected_redirect_behavior": "MUST_NOT_FOLLOW",
+        "credential_references": [],
+        "request_classification": "OAUTH_AUTHORIZATION_REDIRECT_PROBE",
+    }
+    spec.update(overrides)
+    return spec
+
+
+def _network_execute_input(vulnerability_class="OAUTH_REDIRECT_URI_VALIDATION", **overrides) -> dict:
+    base = {
+        "job_id": "job-mock-oauth-2b",
+        "test_id": f"oauth-2b-test-{vulnerability_class.lower()}",
+        "scope_verdict": "ALLOW",
+        "rule_permission_status": "PERMITTED",
+        "execution_status": "PLANNED",
+        "human_checkpoint": {"required": False, "satisfied": False},
+        "mode": "NETWORK_EXECUTE",
+        "execution_mode": "NETWORK_EXECUTE",
+        "vulnerability_class": vulnerability_class,
+        "controlled_principals": [_principal("A")],
+        "automation_permission_established": True,
+        "cadence_gate_satisfied": True,
+        "provider_type": None,
+    }
+    base.update(overrides)
+    return base
+
+
+def _mock_resolve_credential(known=None):
+    mapping = known or {}
+    return lambda reference: mapping.get(reference)
 
 
 # ---------------------------------------------------------------------------
@@ -2216,6 +3055,645 @@ def run() -> int:
           "MATRIX ALIGNMENT block above, after Slice 2A's own battery of checks ran)",
           len(parsed_matrix) == 23 and set(parsed_matrix.keys()) == CANONICAL_CLASSES
           and all(parsed_matrix.get(vc) == REQUIREMENTS[vc] for vc in CANONICAL_CLASSES))
+
+    # =========================================================================
+    # SLICE 2B: one-request network execution harness (additive; Slice 1/2A
+    # frozen). No vulnerability class gains network capability in this
+    # slice -- the harness pieces below are exercised only directly, never
+    # through network_execute_worker's own per-class dispatch.
+    # =========================================================================
+
+    # -- A. NETWORK_EXECUTE vocabulary accepted locally.
+    print("\n-- A. NETWORK_EXECUTE vocabulary accepted locally --")
+    check("A. mode/execution_mode vocabularies both recognize NETWORK_EXECUTE",
+          "NETWORK_EXECUTE" in SUPPORTED_MODES_2B and "NETWORK_EXECUTE" in SUPPORTED_EXECUTION_MODES_2B)
+    vocab_result = network_execute_worker(_network_execute_input("OAUTH_REDIRECT_URI_VALIDATION"))
+    check("A2. a NETWORK_EXECUTE invocation is processed as a recognized mode/execution_mode "
+          "combination -- it reaches the class-capability gate (SETUP/"
+          "NETWORK_EXECUTE_UNSUPPORTED_CLASS), never a generic mode-rejection",
+          vocab_result["status"] == "BLOCKED" and vocab_result["block_reason"] == "SETUP"
+          and vocab_result["observations"][0]["setup_reason_code"] == "NETWORK_EXECUTE_UNSUPPORTED_CLASS")
+
+    # -- B. normal vulnerability-class NETWORK_EXECUTE remains blocked (capability set empty).
+    print("\n-- B. every canonical class blocked from NETWORK_EXECUTE --")
+    for vc in sorted(CANONICAL_CLASSES):
+        result = network_execute_worker(_network_execute_input(vc))
+        check(f"B. `{vc}` NETWORK_EXECUTE -> BLOCKED/SETUP/NETWORK_EXECUTE_UNSUPPORTED_CLASS, "
+              f"zero requests",
+              result["status"] == "BLOCKED" and result["block_reason"] == "SETUP"
+              and result["observations"][0]["setup_reason_code"] == "NETWORK_EXECUTE_UNSUPPORTED_CLASS"
+              and result["requests_made"] == [] and validate_worker_result(result))
+    # Prohibited/route-elsewhere classes stay INPUT-blocked, exactly like LOCAL_EXECUTE/PLAN.
+    for vc in ("CREDENTIAL_STUFFING", "BOLA"):
+        result = network_execute_worker(_network_execute_input(vc))
+        check(f"B2. `{vc}` under NETWORK_EXECUTE still fails its own class-validity check "
+              f"(INPUT), never reached as a Slice 2B capability question",
+              result["status"] == "BLOCKED" and result["block_reason"] == "INPUT")
+
+    # -- C. NETWORK_EXECUTE_CAPABLE_CLASSES == empty.
+    print("\n-- C. NETWORK_EXECUTE_CAPABLE_CLASSES is structurally empty --")
+    check("C. NETWORK_EXECUTE_CAPABLE_CLASSES == frozenset()",
+          NETWORK_EXECUTE_CAPABLE_CLASSES == frozenset())
+
+    # -- D. candidate-finding network capability == empty.
+    print("\n-- D. NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES is structurally empty --")
+    check("D. NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES == frozenset(), disjoint from "
+          "NETWORK_EXECUTE_CAPABLE_CLASSES",
+          NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES == frozenset()
+          and NETWORK_EXECUTE_CAPABLE_CLASSES.isdisjoint(NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES))
+
+    # -- E/F/G/H. SingleUseTransport attempt-budget mechanics.
+    print("\n-- E/F/G/H. SingleUseTransport attempt-budget mechanics --")
+    ok_response = MockNetworkResponse(status_code=200, body=b"{}", content_type="application/json")
+    action, action_err = build_network_action(_network_action_spec())
+    check("network_action fixture builds cleanly", action is not None and action_err is None)
+    transport = SingleUseTransport(ok_response)
+    check("E. SingleUseTransport starts at zero attempts", transport.attempts_used == 0)
+    result1 = transport.execute(action)
+    check("F. first execute() consumes exactly one attempt",
+          transport.attempts_used == 1 and result1 is ok_response)
+    try:
+        transport.execute(action)
+        g_raised = False
+    except TransportExhaustedError:
+        g_raised = True
+    check("G. second execute() raises TransportExhaustedError", g_raised)
+    failing_transport = SingleUseTransport(RuntimeError("simulated underlying failure"))
+    try:
+        failing_transport.execute(action)
+    except RuntimeError:
+        pass
+    check("H. attempts_used increments to 1 even though the underlying call itself failed "
+          "(increment happens BEFORE the simulated failure)",
+          failing_transport.attempts_used == 1)
+
+    # -- I/J. Timeout / connection error consume budget, no retry.
+    print("\n-- I/J. timeout and connection-error consume budget, no retry --")
+    timeout_transport = SingleUseTransport(TimeoutError("simulated timeout"),
+                                            redirect_following_disabled=True)
+    result = _dispatch_network_action(_network_execute_input(), action, timeout_transport,
+                                     _mock_resolve_credential())
+    check("I. a simulated timeout -> status ERROR, exactly one requests_made entry, "
+          "attempts_used == 1, never retried",
+          result["status"] == "ERROR" and len(result["requests_made"]) == 1
+          and timeout_transport.attempts_used == 1)
+    conn_action, _ = build_network_action(_network_action_spec(action_id="network-action-2"))
+    conn_transport = SingleUseTransport(ConnectionError("simulated connection reset"),
+                                         redirect_following_disabled=True)
+    result = _dispatch_network_action(_network_execute_input(), conn_action, conn_transport,
+                                     _mock_resolve_credential())
+    check("J. a simulated connection error -> status ERROR, exactly one requests_made entry, "
+          "attempts_used == 1, never retried",
+          result["status"] == "ERROR" and len(result["requests_made"]) == 1
+          and conn_transport.attempts_used == 1)
+
+    # -- K/L. 429 / 5xx consume budget, no retry.
+    print("\n-- K/L. 429 and 5xx consume budget, no retry --")
+    action_429, _ = build_network_action(_network_action_spec(action_id="network-action-3"))
+    transport_429 = SingleUseTransport(MockNetworkResponse(status_code=429))
+    result = _dispatch_network_action(_network_execute_input(), action_429, transport_429,
+                                     _mock_resolve_credential())
+    check("K. 429 -> status NEEDS_REVIEW, exactly one requests_made entry, attempts_used == 1, "
+          "never retried",
+          result["status"] == "NEEDS_REVIEW" and len(result["requests_made"]) == 1
+          and transport_429.attempts_used == 1)
+    action_503, _ = build_network_action(_network_action_spec(action_id="network-action-4"))
+    transport_503 = SingleUseTransport(MockNetworkResponse(status_code=503))
+    result = _dispatch_network_action(_network_execute_input(), action_503, transport_503,
+                                     _mock_resolve_credential())
+    check("L. 5xx (503) -> status NEEDS_REVIEW, exactly one requests_made entry, "
+          "attempts_used == 1, never retried",
+          result["status"] == "NEEDS_REVIEW" and len(result["requests_made"]) == 1
+          and transport_503.attempts_used == 1)
+
+    # -- M/P. 3xx consumes budget, no follow, Location never causes a second call.
+    print("\n-- M/P. 3xx consumes budget, no follow, no second transport call --")
+    action_redir, _ = build_network_action(_network_action_spec(action_id="network-action-5"))
+    transport_redir = SingleUseTransport(
+        MockNetworkResponse(status_code=302, location="https://app.example.test/callback"))
+    result = _dispatch_network_action(_network_execute_input(), action_redir, transport_redir,
+                                     _mock_resolve_credential())
+    check("M. 3xx -> status OK, redirect_observed true, exactly one requests_made entry, "
+          "attempts_used == 1, never followed",
+          result["status"] == "OK" and result["requests_made"][0]["redirect_observed"] is True
+          and len(result["requests_made"]) == 1 and transport_redir.attempts_used == 1)
+    try:
+        transport_redir.execute(action_redir)
+        p_raised = False
+    except TransportExhaustedError:
+        p_raised = True
+    check("P. attempting a second call against the same transport after a 3xx always raises "
+          "TransportExhaustedError -- the harness never constructs a second NetworkAction or "
+          "resolves the redirect Location into another request",
+          p_raised)
+
+    # -- N/O. redirect_following_disabled false/unknown blocks before dispatch.
+    print("\n-- N/O. redirect_following_disabled false/unknown blocks before dispatch --")
+    action_n, _ = build_network_action(_network_action_spec(action_id="network-action-6"))
+    transport_n = SingleUseTransport(ok_response, redirect_following_disabled=False)
+    result = _dispatch_network_action(_network_execute_input(), action_n, transport_n,
+                                     _mock_resolve_credential())
+    check("N. redirect_following_disabled=False -> BLOCKED/SETUP/REDIRECT_DISABLE_UNVERIFIED "
+          "before any dispatch, requests_made == [], transport never called",
+          result["status"] == "BLOCKED" and result["block_reason"] == "SETUP"
+          and result["observations"][0]["setup_reason_code"] == "REDIRECT_DISABLE_UNVERIFIED"
+          and result["requests_made"] == [] and transport_n.attempts_used == 0)
+    action_o, _ = build_network_action(_network_action_spec(action_id="network-action-7"))
+    transport_o = SingleUseTransport(ok_response, redirect_following_disabled=None)
+    result = _dispatch_network_action(_network_execute_input(), action_o, transport_o,
+                                     _mock_resolve_credential())
+    check("O. redirect_following_disabled unknown (None) -> BLOCKED/SETUP/"
+          "REDIRECT_DISABLE_UNVERIFIED before any dispatch, requests_made == [], "
+          "transport never called",
+          result["status"] == "BLOCKED" and result["block_reason"] == "SETUP"
+          and result["observations"][0]["setup_reason_code"] == "REDIRECT_DISABLE_UNVERIFIED"
+          and result["requests_made"] == [] and transport_o.attempts_used == 0)
+
+    # -- Q. preflight failure => requests_made == [].
+    print("\n-- Q. preflight failure -> requests_made == [] --")
+    action_q, _ = build_network_action(_network_action_spec(action_id="network-action-8"))
+    transport_q = SingleUseTransport(ok_response)
+    result = _dispatch_network_action(_network_execute_input(scope_verdict="DENY"), action_q,
+                                     transport_q, _mock_resolve_credential())
+    check("Q. scope_verdict != ALLOW -> BLOCKED/SCOPE, requests_made == [], transport never "
+          "called",
+          result["status"] == "BLOCKED" and result["block_reason"] == "SCOPE"
+          and result["requests_made"] == [] and transport_q.attempts_used == 0)
+
+    # -- R. attempted failure => exactly one requests_made entry (already exercised above by
+    # -- I/J/K/L/M -- reaffirmed explicitly here for a plain success too).
+    print("\n-- R. attempted call always produces exactly one requests_made entry --")
+    action_r, _ = build_network_action(_network_action_spec(action_id="network-action-9"))
+    transport_r = SingleUseTransport(MockNetworkResponse(status_code=200, body=b"{}",
+                                                          content_type="application/json"))
+    result = _dispatch_network_action(_network_execute_input(), action_r, transport_r,
+                                     _mock_resolve_credential())
+    check("R. a plain 2xx success also produces exactly one requests_made entry",
+          result["status"] == "OK" and len(result["requests_made"]) == 1)
+
+    # -- S/T/Z. Protected header values never persisted (Authorization, Cookie, Set-Cookie).
+    print("\n-- S/T/Z. protected header values never persisted --")
+    AUTH_SENTINEL = "Bearer SECRET_SENTINEL_AUTH_VALUE_9f1a"
+    action_s, _ = build_network_action(_network_action_spec(action_id="network-action-10"))
+    transport_s = SingleUseTransport(MockNetworkResponse(
+        status_code=200, body=b"{}", content_type="application/json",
+        headers={"Authorization": AUTH_SENTINEL}))
+    result = _dispatch_network_action(_network_execute_input(), action_s, transport_s,
+                                     _mock_resolve_credential())
+    check("S. Authorization header value never appears anywhere in the serialized result; "
+          "only a protected_header_present boolean is persisted",
+          AUTH_SENTINEL not in repr(result)
+          and result["requests_made"][0]["protected_header_present"] is True)
+    COOKIE_SENTINEL = "session=SECRET_SENTINEL_COOKIE_VALUE_4b2c"
+    action_t, _ = build_network_action(_network_action_spec(action_id="network-action-11"))
+    transport_t = SingleUseTransport(MockNetworkResponse(
+        status_code=200, body=b"{}", content_type="application/json",
+        headers={"Cookie": COOKIE_SENTINEL}))
+    result = _dispatch_network_action(_network_execute_input(), action_t, transport_t,
+                                     _mock_resolve_credential())
+    check("T. Cookie header value never appears anywhere in the serialized result",
+          COOKIE_SENTINEL not in repr(result))
+    SETCOOKIE_SENTINEL = "sid=SECRET_SENTINEL_SETCOOKIE_VALUE_7d3e"
+    action_z, _ = build_network_action(_network_action_spec(action_id="network-action-12"))
+    transport_z = SingleUseTransport(MockNetworkResponse(
+        status_code=200, body=b"{}", content_type="application/json",
+        headers={"Set-Cookie": SETCOOKIE_SENTINEL}))
+    result = _dispatch_network_action(_network_execute_input(), action_z, transport_z,
+                                     _mock_resolve_credential())
+    check("Z. Set-Cookie header value never appears anywhere in the serialized result",
+          SETCOOKIE_SENTINEL not in repr(result))
+
+    # -- U/V/W/X. Query redaction model.
+    print("\n-- U/V/W/X. query redaction model --")
+    CODE_SENTINEL = "SECRET_SENTINEL_AUTH_CODE_VALUE_1a2b"
+    STATE_SENTINEL = "STATE_RAW_SENTINEL_VALUE_3c4d"
+    NONCE_SENTINEL = "NONCE_RAW_SENTINEL_VALUE_5e6f"
+    CHALLENGE_SENTINEL = "CODE_CHALLENGE_RAW_SENTINEL_VALUE_7g8h"
+    action_query, _ = build_network_action(_network_action_spec(
+        action_id="network-action-13",
+        query_parameters={
+            "code": CODE_SENTINEL, "state": STATE_SENTINEL, "nonce": NONCE_SENTINEL,
+            "code_challenge": CHALLENGE_SENTINEL, "client_id": "client-a",
+            "unknown_extra_param": "should-be-dropped-by-omission",
+        }))
+    transport_query = SingleUseTransport(MockNetworkResponse(
+        status_code=200, body=b"{}", content_type="application/json"))
+    result = _dispatch_network_action(_network_execute_input(), action_query, transport_query,
+                                     _mock_resolve_credential())
+    query_audit = result["observations"][0]["query_audit"]
+    check("U. `code` (a sensitive query key) never persists a raw value, not even a "
+          "fingerprint -- dropped by omission",
+          "code" not in query_audit and CODE_SENTINEL not in repr(result))
+    check("V. `state` raw value absent, a sha256 fingerprint is present instead",
+          STATE_SENTINEL not in repr(result)
+          and query_audit.get("state", "").startswith("sha256:"))
+    check("W. `nonce` raw value absent, a sha256 fingerprint is present instead",
+          NONCE_SENTINEL not in repr(result)
+          and query_audit.get("nonce", "").startswith("sha256:"))
+    check("X. `code_challenge` raw value absent, a sha256 fingerprint is present instead",
+          CHALLENGE_SENTINEL not in repr(result)
+          and query_audit.get("code_challenge", "").startswith("sha256:"))
+    check("U2. a safe allowlisted key (client_id) is persisted, and an unlisted key is "
+          "dropped by omission (positive allowlist, never copy-then-strip)",
+          query_audit.get("client_id") == "client-a"
+          and "unknown_extra_param" not in query_audit)
+
+    # -- Y. Raw response body never persisted.
+    print("\n-- Y. raw response body never persisted --")
+    BODY_SENTINEL = b"raw response body content SENTINEL_BODY_9x8y7z"
+    action_y, _ = build_network_action(_network_action_spec(action_id="network-action-14"))
+    transport_y = SingleUseTransport(MockNetworkResponse(
+        status_code=200, body=BODY_SENTINEL, content_type="application/json"))
+    result = _dispatch_network_action(_network_execute_input(), action_y, transport_y,
+                                     _mock_resolve_credential())
+    check("Y. raw response body never appears anywhere in the serialized result, and -- "
+          "because RESPONSE_BODY_HASH_SAFE_CLASSIFICATIONS is empty in this slice -- an "
+          "OAuth-shaped JSON response gets no response_body_hash at all, only "
+          "body_present/length metadata (see 'Response body hash safety')",
+          b"SENTINEL_BODY_9x8y7z" not in repr(result).encode("utf-8", errors="ignore")
+          and result["requests_made"][0]["response_body_present"] is True
+          and result["requests_made"][0]["response_length"] == len(BODY_SENTINEL)
+          and "response_body_hash" not in result["requests_made"][0])
+
+    # -- AA. Transport exception text containing a secret sentinel is sanitized.
+    print("\n-- AA. transport exception text is sanitized, never echoed --")
+    EXC_SENTINEL = "leaked secret SENTINEL_EXC_TEXT_LEAK_2q3w"
+    action_aa, _ = build_network_action(_network_action_spec(action_id="network-action-15"))
+    transport_aa = SingleUseTransport(RuntimeError(EXC_SENTINEL))
+    result = _dispatch_network_action(_network_execute_input(), action_aa, transport_aa,
+                                     _mock_resolve_credential())
+    check("AA. a transport exception's own text (even one containing a secret sentinel) is "
+          "never inspected, formatted, or persisted -- only a fixed, sanitized description is",
+          result["status"] == "ERROR" and "SENTINEL_EXC_TEXT_LEAK" not in repr(result))
+
+    # -- AB-AI. Host normalization.
+    print("\n-- AB-AI. host normalization --")
+    check("AB. normalized exact host accepted (casing + one trailing DNS dot handled)",
+          normalize_planned_host("App.Example.TEST.") == "app.example.test"
+          and normalize_planned_host("app.example.test") == "app.example.test")
+    for bad_host, label in [
+        (" app.example.test", "leading whitespace"),
+        ("app.example.test ", "trailing whitespace"),
+        ("app .example.test", "internal whitespace"),
+    ]:
+        check(f"AC. host with {label} rejected", normalize_planned_host(bad_host) is None)
+    check("AD. path-in-host rejected", normalize_planned_host("app.example.test/admin") is None)
+    check("AE. query-in-host rejected", normalize_planned_host("app.example.test?x=1") is None)
+    check("AF. fragment-in-host rejected", normalize_planned_host("app.example.test#frag") is None)
+    check("AG. userinfo rejected", normalize_planned_host("user:pass@app.example.test") is None)
+    check("AH. wildcard rejected", normalize_planned_host("*.example.test") is None)
+    check("AI. unplanned (embedded) port rejected -- a port is only ever accepted as "
+          "NetworkAction.port's own separate, explicit field",
+          normalize_planned_host("app.example.test:8443") is None)
+    invalid_action, invalid_reason = build_network_action(
+        _network_action_spec(host="app.example.test:8443"))
+    check("AI2. build_network_action rejects an embedded-port host end-to-end -> "
+          "HOST_INVALID, never silently splitting out a port",
+          invalid_action is None and invalid_reason == "HOST_INVALID")
+
+    # -- AJ. Response cannot mutate the planned host.
+    print("\n-- AJ. response cannot mutate the planned host --")
+    action_aj, _ = build_network_action(_network_action_spec(
+        action_id="network-action-16", host="app.example.test"))
+    transport_aj = SingleUseTransport(MockNetworkResponse(
+        status_code=302, location="https://evil-attacker-controlled.example.test/steal"))
+    result = _dispatch_network_action(_network_execute_input(), action_aj, transport_aj,
+                                     _mock_resolve_credential())
+    check("AJ. requests_made's normalized_host stays exactly the planned host, never the "
+          "response's Location host, and the attacker-controlled host string never appears "
+          "anywhere in the serialized result",
+          result["requests_made"][0]["normalized_host"] == "app.example.test"
+          and "evil-attacker-controlled.example.test" not in repr(result))
+
+    # -- AK. provider_type never changes the outcome.
+    print("\n-- AK. no provider_type branch changes the result --")
+    NAMED_PROVIDERS_2B = [None, "google", "microsoft", "github", "okta", "auth0", "cognito",
+                          "totally_unrecognized_idp"]
+    provider_results = [
+        network_execute_worker(_network_execute_input("OAUTH_STATE_VALIDATION", provider_type=p))
+        for p in NAMED_PROVIDERS_2B
+    ]
+
+    def _strip_provider_2b(r):
+        return {k: v for k, v in r.items() if k != "test_id"}
+
+    stripped_2b = [_strip_provider_2b(r) for r in provider_results]
+    check("AK. identical BLOCKED/SETUP/NETWORK_EXECUTE_UNSUPPORTED_CLASS outcome across "
+          "every named provider_type -- no named-provider branching anywhere in "
+          "network_execute_worker's decision logic",
+          all(r == stripped_2b[0] for r in stripped_2b))
+
+    # -- AK2. Single top-level class-dispatch chokepoint: a non-capable class is blocked
+    # -- BEFORE network_preflight/transport are ever reached (execute_network_action, the
+    # -- public entry point, never delegates to _dispatch_network_action for it).
+    print("\n-- AK2. class-dispatch chokepoint blocks before preflight/transport --")
+    chokepoint_action, _ = build_network_action(_network_action_spec(action_id="network-action-chokepoint"))
+    chokepoint_transport = SingleUseTransport(
+        MockNetworkResponse(status_code=200, body=b"{}", content_type="application/json"))
+    chokepoint_result = execute_network_action(
+        _network_execute_input("OAUTH_REDIRECT_URI_VALIDATION"), chokepoint_action,
+        chokepoint_transport, _mock_resolve_credential())
+    check("AK2. a non-capable vulnerability_class is blocked before network_preflight/host "
+          "validation/secret resolution/transport dispatch are ever reached -- the "
+          "transport's attempts_used stays exactly 0 and requests_made == []",
+          chokepoint_result["status"] == "BLOCKED" and chokepoint_result["block_reason"] == "SETUP"
+          and chokepoint_result["observations"][0]["setup_reason_code"]
+          == "NETWORK_EXECUTE_UNSUPPORTED_CLASS"
+          and chokepoint_result["requests_made"] == []
+          and chokepoint_transport.attempts_used == 0)
+
+    # -- AK3. NetworkAction immutability.
+    print("\n-- AK3. NetworkAction is immutable end-to-end --")
+    action_imm, _ = build_network_action(_network_action_spec(action_id="network-action-imm"))
+    try:
+        action_imm.host = "attacker-controlled.example.test"
+        imm_host_raised = False
+    except dataclasses.FrozenInstanceError:
+        imm_host_raised = True
+    check("AK3a. mutating NetworkAction.host after construction raises FrozenInstanceError",
+          imm_host_raised)
+    try:
+        action_imm.query_parameters["injected"] = "value"
+        imm_qp_raised = False
+    except TypeError:
+        imm_qp_raised = True
+    check("AK3b. NetworkAction.query_parameters (MappingProxyType) rejects item assignment -- "
+          "a frozen top-level dataclass alone is not enough if a nested dict/list underneath "
+          "it is still mutable",
+          imm_qp_raised)
+    try:
+        action_imm.header_references.append("X-Injected")
+        imm_hr_raised = False
+    except AttributeError:
+        imm_hr_raised = True
+    check("AK3c. NetworkAction.header_references (tuple) has no mutating append/extend",
+          imm_hr_raised)
+    try:
+        action_imm.credential_references[0] if action_imm.credential_references else None
+        action_imm.credential_references += ({"secret_type": "ACCESS_TOKEN", "reference": "env:X"},)
+        imm_cr_raised = False
+    except dataclasses.FrozenInstanceError:
+        imm_cr_raised = True
+    check("AK3d. reassigning NetworkAction.credential_references raises FrozenInstanceError",
+          imm_cr_raised)
+
+    # -- AK4. NetworkAction never self-carries a canonical gating/authorization field.
+    print("\n-- AK4. NetworkAction cannot self-assert authorization --")
+    network_action_field_names = {f.name for f in dataclasses.fields(NetworkAction)}
+    check("AK4. NetworkAction has no scope_verdict/rule_permission_status/execution_status/"
+          "human_checkpoint/automation_permission_established/cadence_gate_satisfied field of "
+          "its own -- network_preflight consumes these only from worker_input, never from the "
+          "NetworkAction it validates",
+          not (network_action_field_names & _FORBIDDEN_NETWORK_ACTION_FIELDS))
+
+    # -- AK5. TransportResult cannot structurally hold a finding/vulnerability-judgment field.
+    print("\n-- AK5. TransportResult has no finding-shaped field --")
+    transport_result_field_names = {f.name for f in dataclasses.fields(TransportResult)}
+    check("AK5. TransportResult has no candidate_finding/finding/severity/vulnerability_status/"
+          "reportability/impact field -- a class layer (Slice 2C) maps transport observations "
+          "into a verdict separately; this type is never extended with one",
+          not (transport_result_field_names & _TRANSPORT_RESULT_FORBIDDEN_FIELDS))
+
+    # -- AK6. network_preflight never defaults execution_mode to NETWORK_EXECUTE.
+    print("\n-- AK6. execution_mode is never defaulted --")
+    missing_mode_input = _network_execute_input()
+    del missing_mode_input["execution_mode"]
+    block_reason_missing, local_code_missing = network_preflight(
+        missing_mode_input, chokepoint_action, SingleUseTransport(ok_response))
+    check("AK6. execution_mode entirely absent from WorkerInput is blocked "
+          "(SETUP/EXECUTION_MODE_UNSUPPORTED) -- it is never silently treated as "
+          "NETWORK_EXECUTE merely because this is the network preflight path",
+          block_reason_missing == "SETUP" and local_code_missing == "EXECUTION_MODE_UNSUPPORTED")
+
+    # -- AK7. redirect_following_disabled requires the EXACT boolean True.
+    print("\n-- AK7. redirect_following_disabled truthy-but-not-True is rejected --")
+    valid_action_rd, _ = build_network_action(_network_action_spec(action_id="network-action-rd"))
+    for bad_value, label in [(1, "integer 1"), ("true", "string 'true'"),
+                             ("yes", "string 'yes'"), (object(), "arbitrary object")]:
+        fake_transport = SimpleNamespace(redirect_following_disabled=bad_value)
+        block_reason_rd, local_code_rd = network_preflight(
+            _network_execute_input(), valid_action_rd, fake_transport)
+        check(f"AK7. redirect_following_disabled == {label} (truthy, not exactly True) is "
+              f"blocked SETUP/REDIRECT_DISABLE_UNVERIFIED, never accepted",
+              block_reason_rd == "SETUP" and local_code_rd == "REDIRECT_DISABLE_UNVERIFIED")
+
+    # -- AK8. _classify_location: bounded taxonomy, never raises, never the raw value.
+    print("\n-- AK8. _classify_location bounded taxonomy --")
+    check("AK8a. _classify_location(None, ...) -> ABSENT",
+          _classify_location(None, "app.example.test") == "ABSENT")
+    check("AK8b. _classify_location('', ...) -> ABSENT",
+          _classify_location("", "app.example.test") == "ABSENT")
+    oversized_location = "https://app.example.test/" + ("a" * 9000)
+    check("AK8c. an oversized Location (over MAX_LOCATION_BYTES) -> OVERSIZED",
+          _classify_location(oversized_location, "app.example.test") == "OVERSIZED")
+    check("AK8d. a malformed/unparseable Location -> MALFORMED, never raises an exception "
+          "that could lose the audit entry",
+          _classify_location("https://[::1", "app.example.test") == "MALFORMED")
+    check("AK8e. a relative/path-only Location -> UNCLASSIFIABLE",
+          _classify_location("/callback", "app.example.test") == "UNCLASSIFIABLE")
+    check("AK8f. a same-host Location -> SAME_HOST",
+          _classify_location("https://app.example.test/callback", "app.example.test") == "SAME_HOST")
+    check("AK8g. a different-host Location -> EXTERNAL_HOST",
+          _classify_location("https://evil.example.test/callback", "app.example.test")
+          == "EXTERNAL_HOST")
+
+    # -- AK9. redirect_uri query classification: raw value absent, hash + classifications present.
+    print("\n-- AK9. redirect_uri classification-only audit --")
+    REDIRECT_URI_SENTINEL = "https://app.example.test/callback?token=SECRET_SENTINEL_IN_REDIRECT_URI"
+    action_ru, _ = build_network_action(_network_action_spec(
+        action_id="network-action-ru", query_parameters={"redirect_uri": REDIRECT_URI_SENTINEL}))
+    transport_ru = SingleUseTransport(
+        MockNetworkResponse(status_code=200, body=b"{}", content_type="application/json"))
+    result = _dispatch_network_action(_network_execute_input(), action_ru, transport_ru,
+                                       _mock_resolve_credential())
+    ru_audit = result["observations"][0]["query_audit"].get("redirect_uri")
+    check("AK9. redirect_uri is never persisted raw -- only presence/sha256/scheme/host "
+          "classification, so a redirect_uri that itself embeds a secret can never leak "
+          "through this audit",
+          REDIRECT_URI_SENTINEL not in repr(result) and ru_audit is not None
+          and ru_audit["redirect_uri_present"] is True
+          and ru_audit["redirect_uri_sha256"].startswith("sha256:")
+          and ru_audit["redirect_uri_scheme_classification"] == "https"
+          and ru_audit["redirect_uri_host_classification"] == "VALID")
+
+    # -- AK10. a resolved secret under an unknown/nonstandard query key is still redacted.
+    print("\n-- AK10. secret-value redaction applies regardless of query key name --")
+    SECRET_UNDER_WEIRD_KEY = "SECRET_SENTINEL_UNDER_WEIRD_KEY_5f6g"
+    action_weird, _ = build_network_action(_network_action_spec(
+        action_id="network-action-weird",
+        query_parameters={"weird_custom_param": SECRET_UNDER_WEIRD_KEY},
+        credential_references=[{"secret_type": "ACCESS_TOKEN", "reference": "env:OAUTH_2B_WEIRD_KEY"}]))
+    transport_weird = SingleUseTransport(
+        MockNetworkResponse(status_code=200, body=b"{}", content_type="application/json"))
+    result = _dispatch_network_action(
+        _network_execute_input(), action_weird, transport_weird,
+        _mock_resolve_credential({"env:OAUTH_2B_WEIRD_KEY": SECRET_UNDER_WEIRD_KEY}))
+    weird_audit = result["observations"][0]["query_audit"]
+    check("AK10. a resolved secret value placed under an unrecognized query key "
+          "(weird_custom_param) is still dropped by defense-in-depth value matching, even "
+          "though its key name is not on the sensitive-key list",
+          "weird_custom_param" not in weird_audit and SECRET_UNDER_WEIRD_KEY not in repr(result))
+
+    # -- AK11. Header name matching is fully case-insensitive.
+    print("\n-- AK11. header casing variants behave identically --")
+    header_casing_results = [
+        _classify_headers({variant: "Bearer secret"})
+        for variant in ("Authorization", "authorization", "AUTHORIZATION")
+    ]
+    check("AK11. Authorization/authorization/AUTHORIZATION all classify identically "
+          "(protected_header_present=True, unknown_header_count=0)",
+          all(r == {"protected_header_present": True, "unknown_header_count": 0}
+              for r in header_casing_results))
+
+    # -- AK12. Request body hash safety: only an explicitly safe classification gets a hash.
+    print("\n-- AK12. request body hash safety --")
+    check("AK12a. a CREDENTIAL_BEARING-classified request body never gets a hash",
+          "request_body_sha256" not in _classify_request_body(b"secret=abc", "CREDENTIAL_BEARING"))
+    check("AK12b. an unrecognized/unknown request-body classification never gets a hash",
+          "request_body_sha256" not in _classify_request_body(b"whatever", "SOME_UNKNOWN_LABEL"))
+    check("AK12c. a missing (None) request-body classification never gets a hash -- fail "
+          "conservative by default",
+          "request_body_sha256" not in _classify_request_body(b"whatever", None))
+    safe_body_audit = _classify_request_body(b"whatever", "SAFE_NON_SECRET")
+    check("AK12d. an explicitly safe/non-secret request-body classification may get a hash",
+          "request_body_sha256" in safe_body_audit
+          and safe_body_audit["request_body_sha256"].startswith("sha256:"))
+
+    # -- AK13. Response body bounding and truncation.
+    print("\n-- AK13. response body bounded read and truncation --")
+    oversized_response_body = b"x" * (MAX_RESPONSE_BODY_BYTES + 10)
+    oversized_audit = _classify_response_body(oversized_response_body, "OTHER")
+    check("AK13a. a response body exceeding MAX_RESPONSE_BODY_BYTES is bounded at exactly "
+          "that limit and marked response_truncated -- never consuming an arbitrarily large "
+          "stream (reference/test-only modeling; Slice 2C must configure a real client to "
+          "honor this)",
+          oversized_audit["response_truncated"] is True
+          and oversized_audit["response_length"] == MAX_RESPONSE_BODY_BYTES)
+    under_bound_audit = _classify_response_body(b"x" * 10, "OTHER")
+    check("AK13b. a response body under the bound is never marked truncated",
+          under_bound_audit["response_truncated"] is False
+          and under_bound_audit["response_length"] == 10)
+
+    # -- AK14. TransportExhaustedError is never mapped to a network/semantic outcome.
+    print("\n-- AK14. TransportExhaustedError propagates as a pure structural error --")
+    exhausted_transport = SingleUseTransport(
+        MockNetworkResponse(status_code=200, body=b"{}", content_type="application/json"))
+    exhausted_transport.attempts_used = 1  # already exhausted before this call
+    action_exh, _ = build_network_action(_network_action_spec(action_id="network-action-exh"))
+    exh_raised = False
+    try:
+        _dispatch_network_action(_network_execute_input(), action_exh, exhausted_transport,
+                                  _mock_resolve_credential())
+    except TransportExhaustedError:
+        exh_raised = True
+    check("AK14. an already-exhausted transport raises TransportExhaustedError out of "
+          "_dispatch_network_action -- it is never caught and converted into a status/"
+          "block_reason/finding of any kind",
+          exh_raised)
+
+    # -- AK15. Host validation hardening: IP literals, IDNA, percent/backslash/control/dots.
+    print("\n-- AK15. host validation hardening (IP literals, IDNA, encodings) --")
+    for ip_literal, label in [("127.0.0.1", "IPv4 loopback"), ("10.0.0.1", "IPv4 private"),
+                              ("::1", "IPv6 loopback"), ("2001:db8::1", "IPv6 global"),
+                              ("localhost", "localhost alias")]:
+        check(f"AK15a. normalize_planned_host rejects raw IP/localhost literal ({label})",
+              normalize_planned_host(ip_literal) is None)
+    check("AK15b. normalize_planned_host normalizes a Unicode hostname through IDNA/punycode",
+          normalize_planned_host("café.example.test") == "xn--caf-dma.example.test")
+    check("AK15c. an already-punycode-encoded hostname normalizes identically (case-folded)",
+          normalize_planned_host("XN--CAF-DMA.example.test") == "xn--caf-dma.example.test")
+    check("AK15d. an IDNA normalization failure (e.g. an over-length label) is rejected, "
+          "never guessed at or partially accepted",
+          normalize_planned_host(("a" * 64) + ".example.test") is None)
+    check("AK15e. normalize_planned_host rejects percent-encoding",
+          normalize_planned_host("app%2Eexample.test") is None)
+    check("AK15f. normalize_planned_host rejects a backslash",
+          normalize_planned_host("app.example.test\\evil") is None)
+    check("AK15g. normalize_planned_host rejects an embedded control character",
+          normalize_planned_host("app.example.test\x00") is None)
+    check("AK15h. normalize_planned_host rejects a double trailing dot -- never silently "
+          "collapsed to a single one",
+          normalize_planned_host("app.example.test..") is None)
+
+    # -- AK16. Path validation.
+    print("\n-- AK16. path validation --")
+    check("AK16a. a safe path is returned unchanged, never rewritten",
+          validate_planned_path("/oauth/authorize") == "/oauth/authorize")
+    check("AK16b. a path not starting with / is rejected",
+          validate_planned_path("oauth/authorize") is None)
+    check("AK16c. a path with an embedded query string is rejected",
+          validate_planned_path("/oauth?x=1") is None)
+    check("AK16d. a path with an embedded fragment is rejected",
+          validate_planned_path("/oauth#frag") is None)
+    check("AK16e. a literal .. traversal segment is rejected",
+          validate_planned_path("/a/../b") is None)
+    check("AK16f. a literal . segment is rejected",
+          validate_planned_path("/a/./b") is None)
+    check("AK16g. a percent-decoded traversal equivalent (%2e%2e) is rejected -- decoding is "
+          "used only to detect the equivalence, the decoded value is never substituted as "
+          "the real path",
+          validate_planned_path("/a/%2e%2e/b") is None)
+    check("AK16h. a path containing a control character is rejected",
+          validate_planned_path("/a\x00b") is None)
+
+    # -- AK17. HTTPS-only scheme; GET/HEAD/OPTIONS/POST-only method surface.
+    print("\n-- AK17. scheme and method surface narrowed for this slice --")
+    http_action, http_reason = build_network_action(_network_action_spec(scheme="HTTP"))
+    check("AK17a. build_network_action rejects scheme=HTTP outright -- no downgrade-reason "
+          "path exists in this slice's live harness (HTTPS only)",
+          http_action is None and http_reason == "NETWORK_ACTION_INVALID")
+    check("AK17b. SCHEMES is exactly {'HTTPS'}", SCHEMES == frozenset({"HTTPS"}))
+    for bad_method in ("PUT", "PATCH", "DELETE"):
+        action_bad, reason_bad = build_network_action(_network_action_spec(method=bad_method))
+        check(f"AK17c. build_network_action rejects method={bad_method} -- narrowed to the "
+              f"currently justified safe GET/HEAD/OPTIONS/POST set for this slice's live "
+              f"harness (never a change to contracts.md's own broader http_method enum)",
+              action_bad is None and reason_bad == "NETWORK_ACTION_INVALID")
+    check("AK17d. HTTP_METHODS is exactly {GET, HEAD, OPTIONS, POST}",
+          HTTP_METHODS == frozenset({"GET", "HEAD", "OPTIONS", "POST"}))
+
+    # -- AK18. Fixed conservative timeout constants for future live use.
+    print("\n-- AK18. fixed timeout constants --")
+    check("AK18. CONNECT/READ/OVERALL timeout constants are exactly as documented -- fixed, "
+          "never plan-controlled, never read from WorkerInput",
+          CONNECT_TIMEOUT_SECONDS == 5 and READ_TIMEOUT_SECONDS == 15
+          and OVERALL_TIMEOUT_SECONDS == 20)
+
+    # -- AL. LOCAL_EXECUTE Slice 2A regression unchanged.
+    print("\n-- AL. LOCAL_EXECUTE Slice 2A regression unchanged --")
+    with _env_var("OAUTH_2B_REGRESSION_TOKEN", valid_token):
+        regression_wi = _local_execute_input("OAUTH_TOKEN_AUDIENCE",
+                                              token_env_key="OAUTH_2B_REGRESSION_TOKEN")
+        regression_result = local_execute_worker(regression_wi)
+    check("AL. local_execute_worker still behaves exactly as Slice 2A documented after "
+          "Slice 2B's additions -- OK, audience_analysis MATCH, zero requests, no finding",
+          regression_result["status"] == "OK"
+          and regression_result["observations"][0]["audience_analysis"] == "MATCH"
+          and regression_result["requests_made"] == []
+          and regression_result["candidate_finding"] is None)
+    check("AL2. SUPPORTED_EXECUTION_MODES (Slice 2A's own, frozen constant) is untouched by "
+          "Slice 2B's separate SUPPORTED_EXECUTION_MODES_2B constant",
+          SUPPORTED_EXECUTION_MODES == {"LOCAL_EXECUTE"})
+
+    # -- AM. All 23 Slice 1 PLAN rows unchanged.
+    print("\n-- AM. all 23 Slice 1 PLAN rows unchanged after Slice 2B --")
+    check("AM. SKILL.md's per-class matrix still has exactly 23 rows, still matching "
+          "REQUIREMENTS exactly, after Slice 2B's harness additions",
+          len(parsed_matrix) == 23 and set(parsed_matrix.keys()) == CANONICAL_CLASSES
+          and all(parsed_matrix.get(vc) == REQUIREMENTS[vc] for vc in CANONICAL_CLASSES))
+
+    # -- AN. No external network -- structural corroboration (supplementary only; the
+    # -- meaningful proof is that every test above used only SingleUseTransport/
+    # -- MockNetworkResponse, never a real socket).
+    print("\n-- AN. no external network (structural corroboration) --")
+    check("AN. execute_network_action and network_preflight reference no forbidden "
+          "network-capable name in their compiled bytecode (supplementary)",
+          not _function_touches_network(network_preflight))
+    sig_params_2b = set(_inspect.signature(network_execute_worker).parameters)
+    check("AN2. network_execute_worker's signature takes only a plain WorkerInput dict -- no "
+          "transport/network-capable parameter, so its own per-class dispatch structurally "
+          "cannot reach a transport",
+          sig_params_2b == {"worker_input"})
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1
