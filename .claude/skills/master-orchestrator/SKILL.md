@@ -326,6 +326,59 @@ live `EXECUTE` action against a registered adapter does — see "Automation
 permission gate" above. (Slice 1 has no live adapter, so this has no effect
 yet; it takes effect the moment a live adapter exists.)
 
+If `test-environment-builder`'s PLAN result identifies a `SetupAction` with
+local status `DELEGATED_FOR_ATTESTATION` (no registered mechanical adapter
+applies, but the asset's locality is eligible for attestation — see
+`ownership-provenance-resolver/SKILL.md`), you may invoke
+`ownership-provenance-resolver` next for that asset. `DELEGATED_FOR_ATTESTATION`
+is routing only — it never substitutes for Scope Guard, Safe Harbor, the
+automation permission gate, or the human checkpoint, all of which still gate
+this new invocation exactly as they gate any other delegation. A valid
+`HUMAN_ATTESTED` record this worker produces satisfies Safe Harbor's
+ownership condition (#4) only — never scope, technique permission, or any
+of the four non-delegable human decisions.
+
+**`DELEGATED_FOR_ATTESTATION` is an explicit non-dispatch marker, never
+something to execute.** It names a routing decision only — it must never be
+treated as, confused with, or silently promoted to a dispatchable
+`SetupAction`; the only valid next step for it is inviting
+`ownership-provenance-resolver`'s involvement, never a live `EXECUTE` call.
+Likewise, any `SetupAction.status` you don't recognize from the documented
+vocabulary (`IDENTIFIED | DISPATCHED | COMPLETED | HUMAN_ACTION_REQUIRED |
+BLOCKED | ERROR | DELEGATED_FOR_ATTESTATION`) must fail closed — treat it as
+blocked and surface it for review, never as safe-to-proceed by default just
+because it doesn't match a known "stop" state.
+
+**Minting is a human-controlled action you perform, not something OPR
+completes unaccompanied.** `ownership-provenance-resolver` prepares and
+presents the attestation request (purpose, control basis, named attester,
+and — for Tier 0/3 — an explicit yes/no on whether onward egress beyond
+loopback is excluded); you complete the mint only at the literal moment you
+record the user's own explicit response through the designated
+human-decision-input path, exactly as you already do for the four
+non-delegable decision types. A worker/agent context (including
+`ownership-provenance-resolver` acting alone) can never complete a mint or
+upgrade provenance on its own — if you find yourself inferring what the
+user "would" attest rather than recording what they actually said, stop and
+ask.
+
+**Tier 3 corroboration (`CorroborationExecutor`) is gated exactly like any
+other live request, plus two independent, additional decisions.** When a
+Tier 3 record's nonce-echo corroboration needs the actual round trip, you
+dispatch that one pinned request through `CorroborationExecutor` only after
+the same pre-dispatch sequence any other live request requires (Scope Guard
+→ Safe Harbor → the rate-limit/cadence governor → human checkpoint), **and**
+only once you have separately recorded both an `AUTOMATION_PERMISSION` and
+a `SAFETY_CHECKPOINT` `HumanDecisionRequirement` as `APPROVED` for this
+exact candidate — neither substitutes for the other, and neither is
+something `CorroborationExecutor` (or `ownership-provenance-resolver`) may
+ever grant itself. Its resulting evidence never becomes a `FindingCandidate`
+and never on its own establishes ownership — it is stage (b) of OPR's
+nonce-echo corroboration only; OPR still independently re-derives whether
+the evidence actually corroborates (stage c) before it will ever mint a
+Tier 3 record, and Safe Harbor still independently re-validates that record
+before condition 4 can resolve.
+
 ### Phase 7 — Test Selection
 You do this step yourself (no dedicated worker), and you are the **only**
 skill that gates a `CANDIDATE` test to `PLANNED` (invariant #16). For every

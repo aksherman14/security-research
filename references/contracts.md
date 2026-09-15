@@ -545,6 +545,16 @@ either side of a cross-boundary test. A missing field, or
 researcher-controlled — fail closed — never inferred as controlled merely
 from appearing in this array or from how it's labeled.
 
+`safe-harbor-authorization-verifier` (Skill #3a) additionally requires, for
+its own condition 4 only, a discriminated `ownership_method`
+(`MECHANICALLY_VERIFIED` or `HUMAN_ATTESTED` — see that worker's SKILL.md
+and `ownership-provenance-resolver/SKILL.md`) on any object it must resolve
+ownership for; a bare `researcher_controlled: true` with no such
+discriminator never satisfies 3a's ownership condition by itself, even
+though it remains sufficient for every other worker's own
+`researcher_controlled` check above. This is an additive requirement local
+to 3a's own boundary, not a change to the generic rule in this section.
+
 `http_method` here is copied verbatim from the `planned_tests` entry (see
 `JobState` above) that this `WorkerInput` was generated from — Master
 Orchestrator never sets a different value than what Attack-Surface Planner

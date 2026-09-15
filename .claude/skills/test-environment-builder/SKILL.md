@@ -597,6 +597,60 @@ Orchestrator integration, and every other adapter (HackerOne, Bugcrowd,
 Intigriti, YesWeHack, custom/internal targets). Those remain later slices
 on top of this same, unchanged contract.
 
+## Slice 3 — Ownership Provenance Resolver (OPR) routing (additive; PLAN only)
+
+Slice 1/2's PLAN mode had exactly one outcome when a requirement's
+`adapter_id` isn't a registered adapter: identify it as `IDENTIFIED` anyway
+(PLAN never checked registry membership) and let EXECUTE fail closed later
+as `ADAPTER_REQUIRED`. For a self-hosted local server or personal tunnel,
+that's the wrong answer at the wrong time — no adapter will *ever* exist for
+a loopback address or an ngrok-style tunnel, because ownership of those
+isn't something an Admin-API-style mechanical check can establish at all.
+See `ownership-provenance-resolver/SKILL.md` and
+`jobs/job-20260914T140000Z-livehttpstransport-testA-rerun/summary.md` for
+the gap this closes.
+
+This is a **purely additive, opt-in** change: `plan_next_action` gained two
+new optional parameters, `registry` and `opr_locality_classifier`, both
+defaulting to `None`. No existing caller passes them, so every existing
+behavior — Shopify's mechanical path, `ADAPTER_REQUIRED`/
+`AMBIGUOUS_PLATFORM` fail-closed handling, discovery-before-creation,
+everything documented above this section — is unchanged, byte-for-byte, for
+anyone who doesn't opt in.
+
+When a caller (Master) *does* supply both: if the next requirement's
+`adapter_id` is **not** registered in the supplied `registry`,
+`opr_locality_classifier(host, tunnel_binding)` (Ownership Provenance
+Resolver's own locality-classification function, imported and reused here,
+never reimplemented) is consulted. If it returns a recognized tier
+(`TIER_0_LOOPBACK` or `TIER_3_TUNNEL`), PLAN identifies a `SetupAction` with
+local status **`DELEGATED_FOR_ATTESTATION`** (extending, never replacing,
+the existing `SetupAction.status` vocabulary) and an `opr_tier` field
+naming which tier applies, instead of falling through to the ordinary
+`IDENTIFIED`/`ADAPTER_REQUIRED` handling.
+
+**`DELEGATED_FOR_ATTESTATION` means routing only — never verified ownership
+and never authorization.** It tells Master "no mechanical adapter applies,
+but Ownership Provenance Resolver may be able to help" and nothing more.
+Master gates the resulting invocation of that worker exactly like any other
+delegation; nothing about this status skips Scope Guard, Safe Harbor, the
+automation permission gate, or the human checkpoint.
+
+**Mechanical adapter precedence is structural, not a priority ordering that
+could be bypassed.** The locality check only runs *after* confirming
+`registry.supports(adapter_id)` is `False` — a requirement whose
+`adapter_id` names a real, registered adapter never reaches the OPR routing
+branch at all, regardless of what its host looks like. This worker still
+never mints or asserts ownership itself, and this addition doesn't change
+that: it identifies a routing candidate, nothing more, exactly the same
+authorization-free posture PLAN mode has always had.
+
+Asset-locality classification (is a host loopback, does a declared tunnel
+binding's origin genuinely resolve to one) lives **only** inside Ownership
+Provenance Resolver — this worker calls that function by reference; it
+never reimplements or duplicates the classification logic, and Program
+Rules Parser is never involved in it either.
+
 ## Output
 
 Write to `jobs/<job_id>/outputs/<test_id>-output.json` following the

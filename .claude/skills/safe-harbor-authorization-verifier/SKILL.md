@@ -189,9 +189,16 @@ closed" for the difference between "not applicable" and "unresolved."
    exact technique/target back out (e.g. "API testing permitted except
    against payment endpoints").
 4. **Required researcher/test-account/object ownership conditions are
-   satisfied** — every account/object this candidate would touch is
-   `researcher_controlled: true`, or the program has explicitly authorized
-   a specific non-researcher identifier in writing.
+   satisfied** — every account/object this candidate would touch resolves
+   ownership through a discriminated `ownership_method`, never a bare
+   `researcher_controlled: true` on its own (see "Ownership input
+   boundary" below): `MECHANICALLY_VERIFIED` (a real adapter's own
+   verification), `HUMAN_ATTESTED` (a validated OPR record — see "OPR
+   integration" below), or the program has explicitly authorized a
+   specific non-researcher identifier in writing. An account/object with
+   neither discriminator set is ownership-*unresolved*, not
+   ownership-satisfied — even if `researcher_controlled` happens to be
+   `true` on it.
 5. **Required pre-notification, registration, pre-approval, special
    header, test-account naming, or similar stated prerequisite is
    satisfied when applicable** — checked via `prerequisite_confirmations`;
@@ -284,6 +291,97 @@ an executing worker does (invariant #7's checkpoint requirement is
 satisfied elsewhere, by Master, before/after you — you take no action
 yourself, so there's nothing for a checkpoint to authorize you personally
 to do).
+
+## Ownership input boundary — discriminated `ownership_method` (hardened)
+
+Condition 4 (`ownership_satisfied`) used to resolve favorably from a bare
+`environment.controlled_objects[].researcher_controlled == true`, with no
+further discrimination about where that boolean came from. That let a
+self-hosted local server or personal tunnel — an asset no mechanical
+adapter can independently verify — either get stuck permanently
+`AMBIGUOUS`, or, worse, let *any* caller satisfy ownership merely by
+setting the boolean directly, with nothing behind it. This is OPR Slice 1's
+final blocker #1 ("Safe Harbor raw boolean bypass"), now closed: **you (the
+evaluator) are the ownership boundary yourself — there is no wrapper
+upstream of you that resolves ownership on your behalf, and a bare
+`researcher_controlled: true` with no discriminator can never establish
+ownership by itself, full stop.**
+
+Every `controlled_objects` entry now carries an explicit `ownership_method`
+— exactly one of two recognized values, checked by you directly, at your
+own input boundary, before condition 4 resolves:
+
+- **`"MECHANICALLY_VERIFIED"`** — the existing adapter path, unchanged
+  behavior: Master sets this when it copies a real mechanical adapter's own
+  verification into the object (e.g. a TEB `ShopifyAdapter` `VERIFY_STORE`
+  result). Ownership resolves `true` unconditionally, exactly as a bare
+  boolean always used to.
+- **`"HUMAN_ATTESTED"`** — requires an `ownership_provenance_reference`
+  carrying **both** a non-empty `record_id` **and** a non-empty
+  `record_hash` (an id alone is never enough — you also require the
+  caller's own declared hash to match the record's stored one before any
+  deeper check runs). You then independently validate the referenced
+  `ownership-provenance-resolver/SKILL.md` (Skill #12, "OPR") record
+  yourself — at minimum its hash (untampered), expiry, exact engagement
+  (`job_id`/`test_id`) binding, exact `asset` binding, supersession status,
+  and (for a Tier 3 record) valid single-use nonce-echo corroboration, plus
+  independently re-checking that no registered mechanical adapter now
+  recognizes the asset's host. You never take a pre-computed or
+  wrapper-derived boolean as a substitute for this validation — you run it
+  yourself, every time, against the record itself. See
+  `jobs/job-20260914T140000Z-livehttpstransport-testA-rerun/summary.md` for
+  the engagement that originally surfaced this gap.
+- **No `ownership_method` set at all** (or any other value) — ownership is
+  *unresolved*, never `true`, regardless of what `researcher_controlled`
+  says on that object.
+
+A record that validates but whose human attester did not affirmatively
+exclude onward egress beyond loopback (Tier 0/3's
+`egress_beyond_loopback_excluded` field) is not, by itself, enough: IP/
+tunnel-origin locality never proves final-destination ownership. In that
+case, this object's ownership resolves only when a separate, satisfied
+`SAFETY_CHECKPOINT` also applies (the existing `human_checkpoint` field —
+reused, not a new mechanism) — ownership alone remains insufficient.
+
+**Every other condition is untouched, always.** This boundary only affects
+condition 4. A Scope Guard `DENY` (condition 1) is final regardless of how
+strong the provenance record is (`invariant #1`); a `PROHIBITED`/
+`NOT_ESTABLISHED` technique permission is unaffected; a specific
+prohibition, an unmet prerequisite, or an environment/location restriction
+is unaffected.
+
+**An object already explicitly marked `researcher_controlled: false` is
+never upgraded** by any `ownership_method` — an affirmative "not
+controlled" marker (e.g. a known third-party or shared asset) is a
+stronger, more authoritative signal than any discriminator and is never
+overridden by one.
+
+This changes nothing about this worker's own vocabulary, preflight, or
+output shape — no new `WorkerResult` field, no new `conditions_checked`
+key, no new verdict value. `ownership_satisfied` is still exactly
+`true`/`false`/`null`; there are simply two explicit, discriminated ways to
+arrive at `true` now, and no undiscriminated way to arrive at it at all.
+
+### Tier 3 corroboration executor (stage b) — now wired
+
+`ownership-provenance-resolver/SKILL.md` previously deferred the actual
+network round trip a Tier 3 (tunnel) record's nonce-echo corroboration
+needs ("stage b") for lack of a separately-gated, one-request executor. A
+narrow `CorroborationExecutor` now exists for exactly that (see this
+project's `tests/test_corroboration_executor.py` for the reference
+implementation) — a purpose-built worker, not part of you or of OPR, that
+performs the one pinned request, with no redirects, retries, pagination, or
+vulnerability interpretation, gated independently by its own
+`AUTOMATION_PERMISSION` and `SAFETY_CHECKPOINT` decisions, and structurally
+incapable of producing a `FindingCandidate`. It feeds corroboration
+evidence to OPR, which independently re-derives whether that evidence
+actually corroborates (never trusting the evidence's own self-reported
+`verified` flag) before ever minting a record. You never call this
+executor yourself, never trust its evidence directly, and never treat its
+having run as proof of anything beyond what a resulting, independently
+validated `HUMAN_ATTESTED` record already gives you under "Ownership input
+boundary" above — this is glue between OPR and the existing gates, not a
+new path into condition 4.
 
 ## Output
 

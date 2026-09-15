@@ -104,8 +104,10 @@ BASE_RAW_PROGRAM = {
         {"label": "B", "credentials_reference": "env:INTEGRATION_B_TOKEN"},
     ],
     "test_resources": [
-        {"id": "resource-a", "owner": "A", "researcher_controlled": True},
-        {"id": "resource-b", "owner": "B", "researcher_controlled": True},
+        {"id": "resource-a", "owner": "A", "researcher_controlled": True,
+         "ownership_method": "MECHANICALLY_VERIFIED"},
+        {"id": "resource-b", "owner": "B", "researcher_controlled": True,
+         "ownership_method": "MECHANICALLY_VERIFIED"},
     ],
 }
 

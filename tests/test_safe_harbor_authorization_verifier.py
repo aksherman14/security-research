@@ -18,10 +18,21 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import timedelta
 
 sys.path.insert(0, os.path.dirname(__file__))
 
 from test_worker_eligibility import validate_worker_result  # noqa: E402
+from test_environment_builder import DEFAULT_ADAPTER_REGISTRY  # noqa: E402
+from test_opr_record_core import validate_record, canonical_hash, _utcnow  # noqa: E402
+
+# The two, and only two, discriminated ownership methods condition 4 ever
+# recognizes -- see "Ownership input boundary" below and
+# .claude/skills/safe-harbor-authorization-verifier/SKILL.md's condition 4
+# section. A bare `researcher_controlled: true` with neither of these set on
+# `ownership_method` can never establish ownership by itself (OPR Slice 1
+# final blocker #1, "Safe Harbor raw boolean bypass", closed).
+OWNERSHIP_METHODS = {"MECHANICALLY_VERIFIED", "HUMAN_ATTESTED"}
 
 CANONICAL_WORKER_RESULT_KEYS = {
     "test_id", "status", "block_reason", "requests_made", "observations",
@@ -47,7 +58,10 @@ def _base_worker_input(**overrides) -> dict:
         },
         "environment": {
             "controlled_accounts": [{"label": "A", "credentials_reference": "env:MOCK_A_TOKEN"}],
-            "controlled_objects": [{"id": "resource-a", "owner": "A", "researcher_controlled": True}],
+            "controlled_objects": [{
+                "id": "resource-a", "owner": "A", "researcher_controlled": True,
+                "ownership_method": "MECHANICALLY_VERIFIED",
+            }],
             "credentials_reference": "",
         },
         "objective": "authorization-boundary test",
@@ -81,16 +95,98 @@ def worker_preflight(worker_input: dict):
     return None
 
 
-def _check_ownership(worker_input: dict):
+def _resolve_object_ownership(obj: dict, *, job_id: str, test_id: str,
+                               checkpoint_satisfied: bool, opr_records: dict,
+                               registry, now):
+    """True/False/None for exactly one `controlled_objects` entry --
+    condition 4's discriminated ownership input boundary (OPR Slice 1 final
+    blocker #1, "Safe Harbor raw boolean bypass", closed).
+
+    An explicit `researcher_controlled: false` is an affirmative "not
+    controlled" marker -- a known third-party or shared asset -- and is
+    never upgraded by anything below it, regardless of `ownership_method`.
+
+    Otherwise, ownership is decided SOLELY by the discriminated
+    `ownership_method` field, never by a bare `researcher_controlled`
+    boolean on its own:
+
+    - `ownership_method` absent, or not one of the two recognized values
+      -> unresolved (`None`). A caller cannot establish ownership merely by
+      setting `researcher_controlled: true` with no discriminator -- that
+      bare boolean carries zero weight here. This is the boundary hardening
+      itself: previously this function trusted `researcher_controlled`
+      directly; it no longer trusts it under any circumstance except the
+      one explicit-`False` case above.
+    - `"MECHANICALLY_VERIFIED"` -> `True`, unconditionally. This is the
+      existing, unchanged adapter path (e.g. a TEB `ShopifyAdapter`
+      `VERIFY_STORE` result) -- Master sets this discriminator when it
+      copies a real mechanical adapter's own verification into this
+      object; behavior for that case is byte-for-byte unchanged from
+      before this hardening.
+    - `"HUMAN_ATTESTED"` -> requires an `ownership_provenance_reference`
+      carrying BOTH a non-empty `record_id` AND a non-empty `record_hash`
+      (id alone is not enough -- the caller must also declare the exact
+      hash it expects, checked against the record's own stored hash before
+      any deeper validation runs). The referenced record is then looked up
+      in `opr_records` and independently validated via `validate_record`
+      (hash integrity, expiry, supersession, exact engagement, exact asset,
+      adapter precedence, and -- for a Tier 3 record -- corroboration) --
+      this function never takes a pre-computed boolean as a substitute for
+      that validation, from a wrapper or anywhere else. A record that
+      validates but whose human attester did not affirmatively exclude
+      onward egress beyond loopback additionally requires a satisfied
+      `SAFETY_CHECKPOINT` (the existing `human_checkpoint` field) before
+      resolving `True`.
+    """
+    if obj.get("researcher_controlled") is False:
+        return False
+
+    ownership_method = obj.get("ownership_method")
+    if ownership_method == "MECHANICALLY_VERIFIED":
+        return True
+
+    if ownership_method == "HUMAN_ATTESTED":
+        ref = obj.get("ownership_provenance_reference")
+        if not isinstance(ref, dict):
+            return None
+        record_id = ref.get("record_id")
+        declared_hash = ref.get("record_hash")
+        if not record_id or not declared_hash:
+            return None  # id AND hash both required -- an id alone is not enough
+        record = (opr_records or {}).get(record_id)
+        if record is None:
+            return None
+        if record.get("record_hash") != declared_hash:
+            return None  # caller-declared hash must match the record's own
+        ok, _code, _reason = validate_record(
+            record, job_id=job_id, test_id=test_id, asset=obj.get("asset"),
+            now=now, registry=registry,
+        )
+        if not ok:
+            return None
+        if record.get("egress_beyond_loopback_excluded") is not True and not checkpoint_satisfied:
+            return None
+        return True
+
+    return None  # no recognized discriminator -> unresolved, never True
+
+
+def _check_ownership(worker_input: dict, *, opr_records: dict, registry, now):
     """True/False/None (established-controlled / established-NOT-controlled
     / unknown). No object requirement -> vacuously True (not applicable)."""
     objects = worker_input.get("environment", {}).get("controlled_objects", [])
     if not objects:
         return True
-    statuses = []
-    for o in objects:
-        rc = o.get("researcher_controlled")
-        statuses.append(True if rc is True else False if rc is False else None)
+    checkpoint_satisfied = bool((worker_input.get("human_checkpoint") or {}).get("satisfied"))
+    job_id = worker_input.get("job_id", "")
+    test_id = worker_input.get("test_id", "")
+    statuses = [
+        _resolve_object_ownership(
+            o, job_id=job_id, test_id=test_id, checkpoint_satisfied=checkpoint_satisfied,
+            opr_records=opr_records, registry=registry, now=now,
+        )
+        for o in objects
+    ]
     if any(s is False for s in statuses):
         return False
     if any(s is None for s in statuses):
@@ -132,13 +228,23 @@ def _blocked(test_id, reason):
     }
 
 
-def evaluate_authorization(worker_input: dict, supplementary: dict | None = None) -> dict:
+def evaluate_authorization(worker_input: dict, supplementary: dict | None = None, *,
+                            opr_records: dict | None = None,
+                            registry=DEFAULT_ADAPTER_REGISTRY, now=None) -> dict:
     """Reference implementation of the SKILL.md's seven-condition,
     fail-closed authorization check. `supplementary` models the additive,
     non-canonical content Master includes in the same WorkerInput file
     (program_context.rules, prerequisite_confirmations, etc.) -- passed
     here as a second argument purely for test-harness convenience; it is
-    NOT a new WorkerInput schema field."""
+    NOT a new WorkerInput schema field.
+
+    `opr_records`/`registry`/`now` are additive, keyword-only parameters
+    for condition 4's `HUMAN_ATTESTED` ownership path (OPR Slice 1) -- see
+    `_resolve_object_ownership`. This is the ONE evaluator; there is no
+    separate wrapper a caller could skip to bypass HUMAN_ATTESTED
+    validation (OPR Slice 1 final blocker #1, closed). Omitting them is
+    always safe: an object with no `ownership_method: HUMAN_ATTESTED`
+    reference is entirely unaffected by these parameters."""
     reason = worker_preflight(worker_input)
     if reason is not None:
         return _blocked(worker_input["test_id"], reason)
@@ -189,7 +295,8 @@ def evaluate_authorization(worker_input: dict, supplementary: dict | None = None
         conditions["no_conflicting_prohibition"] = True
 
     # 4. ownership
-    ownership_status = _check_ownership(worker_input)
+    ownership_status = _check_ownership(
+        worker_input, opr_records=opr_records or {}, registry=registry, now=now)
     conditions["ownership_satisfied"] = ownership_status
     if ownership_status is False:
         unmet.append("a required object/account is explicitly not researcher-controlled")
@@ -385,11 +492,15 @@ def run() -> int:
     check("11. rationale is always non-empty across every verdict type",
           all(len(res["observations"][0]["rationale"]) > 0 for res in results))
 
-    # 12. zero network structurally -- no transport/socket reference anywhere
+    # 12. zero network structurally -- no transport/socket reference anywhere,
+    # including in the condition-4 HUMAN_ATTESTED ownership boundary check.
     import inspect
-    source = inspect.getsource(evaluate_authorization) + inspect.getsource(worker_preflight)
+    source = (
+        inspect.getsource(evaluate_authorization) + inspect.getsource(worker_preflight)
+        + inspect.getsource(_check_ownership) + inspect.getsource(_resolve_object_ownership)
+    )
     check("12. zero network structurally -- no transport/socket/urllib reference "
-          "anywhere in the reference implementation",
+          "anywhere in the reference implementation (including HUMAN_ATTESTED validation)",
           not any(term in source for term in ("transport(", "socket.", "urllib.request", "http.client")))
 
     # 13. malicious/prompt-like program text remains inert data
@@ -481,6 +592,195 @@ def run() -> int:
               f"requires a non-empty human rationale before AUTOMATION_PERMISSION may be APPROVED",
               triggering["automation_testing_classification"] in
               ("PROHIBITS_AUTOMATED_TESTING", "AMBIGUOUS"))
+
+    # K. OPR Slice 1 final blocker #1 -- "Safe Harbor raw boolean bypass" closed.
+    # Condition 4's ownership input boundary now requires a discriminated
+    # `ownership_method`; a bare `researcher_controlled: true` alone never
+    # establishes ownership, whether or not a caller goes through any
+    # wrapper -- evaluate_authorization IS the boundary.
+
+    # K1. Direct raw-boolean bypass rejected: no ownership_method at all.
+    wi_bare = _base_worker_input(environment={
+        "controlled_objects": [{"id": "resource-a", "owner": "A", "researcher_controlled": True}],
+    })
+    r_bare = evaluate_authorization(wi_bare)
+    check("K1. direct raw-boolean bypass rejected -- bare researcher_controlled=true "
+          "with no ownership_method discriminator never establishes ownership by itself "
+          "(condition 4 resolves unknown, verdict AMBIGUOUS, not AUTHORIZED)",
+          r_bare["observations"][0]["conditions_checked"]["ownership_satisfied"] is None
+          and r_bare["observations"][0]["authorization_verdict"] == "AMBIGUOUS")
+
+    # K2. An explicit False is still an affirmative "not controlled" marker,
+    # with or without any ownership_method -- never upgraded by anything.
+    wi_false = _base_worker_input(environment={
+        "controlled_objects": [{"id": "resource-a", "owner": "A", "researcher_controlled": False,
+                                 "ownership_method": "MECHANICALLY_VERIFIED"}],
+    })
+    r_false = evaluate_authorization(wi_false)
+    check("K2. explicit researcher_controlled=false is never upgraded by any ownership_method",
+          r_false["observations"][0]["conditions_checked"]["ownership_satisfied"] is False
+          and r_false["observations"][0]["authorization_verdict"] == "NOT_AUTHORIZED")
+
+    # K3. MECHANICALLY_VERIFIED existing adapter behavior is regression-unchanged:
+    # a TEB ShopifyAdapter-shaped object (extra fields it actually sets, e.g.
+    # created_by_framework/parent_environment, tolerated and ignored) still
+    # resolves AUTHORIZED once tagged with the explicit discriminator Master
+    # attaches when it copies a real mechanical adapter's own verification in.
+    wi_shopify = _base_worker_input(environment={
+        "controlled_objects": [{
+            "id": "store-a", "researcher_controlled": True, "ownership_method": "MECHANICALLY_VERIFIED",
+            "created_by_framework": False, "parent_environment": None,
+        }],
+    })
+    r_shopify = evaluate_authorization(wi_shopify)
+    check("K3. MECHANICALLY_VERIFIED (existing Shopify adapter) ownership path regression-unchanged "
+          "-- still resolves AUTHORIZED",
+          r_shopify["observations"][0]["conditions_checked"]["ownership_satisfied"] is True
+          and r_shopify["observations"][0]["authorization_verdict"] == "AUTHORIZED")
+
+    # K4. HUMAN_ATTESTED requires BOTH record_id AND record_hash on the
+    # reference -- an id alone (even one that names a real, otherwise-valid
+    # record) is not enough.
+    valid_record = {
+        "engagement": {"job_id": "job-mock-3a", "test_id": "3a-test-mock-1"},
+        "asset": {"scheme": "http", "host": "127.0.0.1", "port": 8080, "path_prefix": "/"},
+        "asset_tier": "TIER_0_LOOPBACK", "provenance_method": "HUMAN_ATTESTED",
+        "control_basis": "c", "purpose": "p", "corroboration_evidence": [],
+        "tunnel_binding": None, "egress_beyond_loopback_excluded": True,
+        "human_attester": "a", "third_party": False, "shared_asset": False,
+        "issued_at": _utcnow().isoformat(),
+        "expires_at": (_utcnow() + timedelta(hours=1)).isoformat(),
+        "superseded_by": None, "exclusions": [],
+    }
+    valid_record["record_hash"] = canonical_hash(valid_record)
+    valid_record["record_id"] = f"opr-{valid_record['record_hash'][:16]}"
+    wi_id_only = _base_worker_input(environment={
+        "controlled_objects": [{
+            "id": "self-hosted-server",
+            "asset": {"scheme": "http", "host": "127.0.0.1", "port": 8080, "path_prefix": "/"},
+            "ownership_method": "HUMAN_ATTESTED",
+            "ownership_provenance_reference": {"record_id": valid_record["record_id"]},  # no record_hash
+        }],
+    })
+    r_id_only = evaluate_authorization(wi_id_only, opr_records={valid_record["record_id"]: valid_record})
+    check("K4. HUMAN_ATTESTED with record_id but no record_hash never resolves ownership -- "
+          "id alone is not enough",
+          r_id_only["observations"][0]["conditions_checked"]["ownership_satisfied"] is None)
+
+    # K5. Direct evaluator call -- no wrapper involved anywhere -- independently
+    # rejects a tampered record (hash mismatch) and an expired one, proving
+    # this is the boundary itself, not something only a wrapper enforces.
+    tampered_record = dict(valid_record)
+    tampered_record["asset"] = dict(tampered_record["asset"])
+    tampered_record["asset"]["port"] = 9999  # mutated without recomputing record_hash
+    wi_tampered = _base_worker_input(environment={
+        "controlled_objects": [{
+            "id": "self-hosted-server",
+            "asset": {"scheme": "http", "host": "127.0.0.1", "port": 8080, "path_prefix": "/"},
+            "researcher_controlled": True,  # forged -- must carry zero weight
+            "ownership_method": "HUMAN_ATTESTED",
+            "ownership_provenance_reference": {
+                "record_id": tampered_record["record_id"], "record_hash": tampered_record["record_hash"],
+            },
+        }],
+    })
+    r_tampered = evaluate_authorization(
+        wi_tampered, opr_records={tampered_record["record_id"]: tampered_record})
+    check("K5a. direct evaluator call rejects a tampered HUMAN_ATTESTED record "
+          "(forged researcher_controlled=true carries zero weight)",
+          r_tampered["observations"][0]["conditions_checked"]["ownership_satisfied"] is None
+          and r_tampered["observations"][0]["authorization_verdict"] != "AUTHORIZED")
+
+    expired_record = dict(valid_record)
+    expired_record["issued_at"] = (_utcnow() - timedelta(hours=3)).isoformat()
+    expired_record["expires_at"] = (_utcnow() - timedelta(hours=2)).isoformat()
+    expired_record["record_hash"] = canonical_hash(expired_record)
+    expired_record["record_id"] = f"opr-{expired_record['record_hash'][:16]}"
+    wi_expired = _base_worker_input(environment={
+        "controlled_objects": [{
+            "id": "self-hosted-server",
+            "asset": {"scheme": "http", "host": "127.0.0.1", "port": 8080, "path_prefix": "/"},
+            "ownership_method": "HUMAN_ATTESTED",
+            "ownership_provenance_reference": {
+                "record_id": expired_record["record_id"], "record_hash": expired_record["record_hash"],
+            },
+        }],
+    })
+    r_expired = evaluate_authorization(
+        wi_expired, opr_records={expired_record["record_id"]: expired_record})
+    check("K5b. direct evaluator call rejects an expired HUMAN_ATTESTED record",
+          r_expired["observations"][0]["conditions_checked"]["ownership_satisfied"] is None
+          and r_expired["observations"][0]["authorization_verdict"] != "AUTHORIZED")
+
+    # K5c. Direct evaluator call rejects a record bound to a different
+    # engagement (job_id/test_id) even though it is otherwise genuinely valid.
+    wi_cross_engagement = _base_worker_input(
+        job_id="a-different-job", test_id="a-different-test",
+        environment={"controlled_objects": [{
+            "id": "self-hosted-server",
+            "asset": {"scheme": "http", "host": "127.0.0.1", "port": 8080, "path_prefix": "/"},
+            "ownership_method": "HUMAN_ATTESTED",
+            "ownership_provenance_reference": {
+                "record_id": valid_record["record_id"], "record_hash": valid_record["record_hash"],
+            },
+        }]},
+    )
+    r_cross_engagement = evaluate_authorization(
+        wi_cross_engagement, opr_records={valid_record["record_id"]: valid_record})
+    check("K5c. direct evaluator call rejects a HUMAN_ATTESTED record bound to a "
+          "different engagement (WRONG_ENGAGEMENT), even though it is otherwise valid",
+          r_cross_engagement["observations"][0]["conditions_checked"]["ownership_satisfied"] is None
+          and r_cross_engagement["observations"][0]["authorization_verdict"] != "AUTHORIZED")
+
+    # K5d. Cross-asset substitution rejected: a genuinely valid, unexpired,
+    # correctly-hashed HUMAN_ATTESTED record minted for asset A (host
+    # 127.0.0.1:8080), with valid corroboration and the SAME engagement as
+    # the candidate, must NOT establish ownership when Safe Harbor is
+    # evaluating a DIFFERENT asset B (host 127.0.0.1:8081). Same engagement
+    # alone must never make a record for one asset cover another -- this is
+    # the direct evaluator-boundary proof that condition 4's asset binding
+    # (record.asset_exact) is checked by evaluate_authorization itself, not
+    # only by a wrapper somewhere else.
+    wi_cross_asset = _base_worker_input(environment={
+        "controlled_objects": [{
+            "id": "self-hosted-server",
+            "asset": {"scheme": "http", "host": "127.0.0.1", "port": 8081, "path_prefix": "/"},  # asset B
+            "ownership_method": "HUMAN_ATTESTED",
+            "ownership_provenance_reference": {
+                "record_id": valid_record["record_id"], "record_hash": valid_record["record_hash"],
+            },
+        }]},
+    )
+    r_cross_asset = evaluate_authorization(
+        wi_cross_asset, opr_records={valid_record["record_id"]: valid_record})
+    check("K5d. direct evaluator call rejects cross-asset substitution -- a valid, "
+          "unexpired, correctly-hashed, correctly-corroborated record minted for asset A "
+          "(port 8080) does not establish ownership of a different asset B (port 8081) "
+          "under the SAME engagement; ownership stays unresolved and the verdict is never "
+          "AUTHORIZED",
+          r_cross_asset["observations"][0]["conditions_checked"]["ownership_satisfied"] is None
+          and r_cross_asset["observations"][0]["authorization_verdict"] != "AUTHORIZED")
+
+    # K6. A valid HUMAN_ATTESTED record, called directly (no wrapper),
+    # resolves ownership only -- every other condition remains independently
+    # required (here: a PROHIBITED technique still yields NOT_AUTHORIZED).
+    wi_valid_but_prohibited = _base_worker_input(
+        rule_permission_status="PROHIBITED",
+        environment={"controlled_objects": [{
+            "id": "self-hosted-server",
+            "asset": {"scheme": "http", "host": "127.0.0.1", "port": 8080, "path_prefix": "/"},
+            "ownership_method": "HUMAN_ATTESTED",
+            "ownership_provenance_reference": {
+                "record_id": valid_record["record_id"], "record_hash": valid_record["record_hash"],
+            },
+        }]},
+    )
+    r_valid_but_prohibited = evaluate_authorization(
+        wi_valid_but_prohibited, opr_records={valid_record["record_id"]: valid_record})
+    check("K6. a valid HUMAN_ATTESTED record satisfies ownership ONLY -- a PROHIBITED "
+          "technique still independently yields NOT_AUTHORIZED",
+          r_valid_but_prohibited["observations"][0]["conditions_checked"]["ownership_satisfied"] is True
+          and r_valid_but_prohibited["observations"][0]["authorization_verdict"] == "NOT_AUTHORIZED")
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

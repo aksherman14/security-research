@@ -35,6 +35,7 @@ Master Orchestrator (controller, owns job_state.json)
         ├── Attack-Surface Planner  (Phase 4 — build planned_tests matrix)
         ├── Technology Profiler     (Phase 5 — observed tech, not assumptions)
         ├── Test Environment Builder(Phase 6 — controlled accounts/objects)
+        ├── Ownership Provenance Resolver (invoked when Phase 6 reports DELEGATED_FOR_ATTESTATION — self-hosted/tunnel asset ownership, HUMAN_ATTESTED only)
         │        [Phase 7 — test selection: Master Orchestrator itself]
         ├── (test-type workers)     (Phase 8 — see workers/README.md)
         ├── Safe Harbor & Auth Verifier (pre-dispatch gate, every live request — narrows permission only)

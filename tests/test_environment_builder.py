@@ -46,6 +46,13 @@ ENV_SETUP_RESULT_STATUSES = {"READY", "PARTIAL", "HUMAN_ACTION_REQUIRED", "BLOCK
 SETUP_ACTION_STATUSES = {
     "IDENTIFIED", "DISPATCHED", "COMPLETED",
     "HUMAN_ACTION_REQUIRED", "BLOCKED", "ERROR",
+    # OPR Slice 1 (additive): a routing-only marker meaning "no registered
+    # mechanical adapter applies, but this asset's locality is eligible for
+    # Ownership Provenance Resolver attestation." It carries zero
+    # authorization/ownership weight by itself -- see
+    # ownership-provenance-resolver/SKILL.md and
+    # test_ownership_provenance_resolver.py.
+    "DELEGATED_FOR_ATTESTATION",
 }
 
 # Local, non-canonical reason codes -- never valid values for the canonical
@@ -53,6 +60,12 @@ SETUP_ACTION_STATUSES = {
 LOCAL_SETUP_REASON_CODES = {
     "ADAPTER_REQUIRED", "AMBIGUOUS_PLATFORM",
     "MISSING_CREDENTIAL_REFERENCE", "UNSUPPORTED_SETUP_ACTION",
+    # OPR Slice 1 hardening (additive): execute_action's own explicit,
+    # fail-closed SetupAction.status handling -- see execute_action's
+    # docstring for why these exist even though status normally carries no
+    # authorization weight (restricting dispatch is not the same as
+    # granting it).
+    "UNKNOWN_SETUP_STATUS", "ATTESTATION_REQUIRED_NOT_DISPATCHABLE",
 }
 
 # No adapters are implemented in Slice 1. Every adapter_id -- Shopify
@@ -149,7 +162,7 @@ def _finalize(result: dict) -> dict:
 
 
 def plan_next_action(worker_input: dict, requirements=None, existing_environment=None,
-                      prior_setup_actions=None) -> dict:
+                      prior_setup_actions=None, registry=None, opr_locality_classifier=None) -> dict:
     """PLAN mode: zero network, identifies at most one next SetupAction.
     Never dispatches; never marks anything as authorized -- that is
     Master's job entirely, via a fresh, ephemeral Scope Guard/3a/8a/
@@ -159,6 +172,21 @@ def plan_next_action(worker_input: dict, requirements=None, existing_environment
     not yet attempted is identified as that discovery action FIRST, never
     jumping straight to a CREATE-type action while an unverified reuse
     possibility exists.
+
+    `registry`/`opr_locality_classifier` (OPR Slice 1, additive): both
+    default to `None`, which reproduces this function's pre-OPR behavior
+    byte-for-byte -- no existing caller passes them, so nothing about the
+    existing mechanical-adapter path above changes for anyone who doesn't
+    opt in. Only
+    when BOTH are explicitly supplied does PLAN additionally check whether
+    the next requirement's `adapter_id` names a mechanical adapter the
+    caller's own registry actually has registered; if (and only if) it does
+    NOT, `opr_locality_classifier(host, tunnel_binding)` is asked whether
+    this asset's locality is eligible for Ownership Provenance Resolver
+    (OPR) attestation (Tier 0 loopback / Tier 3 declared tunnel binding). A
+    registered mechanical adapter always takes precedence -- this branch is
+    never reached at all when one applies, so mechanical adapter precedence
+    is structurally preserved, not merely documented.
     """
     reason = _plan_preflight(worker_input)
     if reason is not None:
@@ -187,6 +215,30 @@ def plan_next_action(worker_input: dict, requirements=None, existing_environment
             worker_input["test_id"], "SETUP",
             detail="cannot determine platform for this requirement",
             setup_reason_code="AMBIGUOUS_PLATFORM"))
+
+    # --- OPR routing (additive, opt-in only -- see docstring above) ---
+    if registry is not None and opr_locality_classifier is not None and not registry.supports(adapter_id):
+        opr_tier = opr_locality_classifier(next_req.get("host"), next_req.get("tunnel_binding"))
+        if opr_tier is not None:
+            action = {
+                "step_id": next_req.get("step_id", f"step-{len(prior_actions) + 1:03d}"),
+                "action_type": "OWNERSHIP_ATTESTATION_REQUIRED",
+                "adapter_id": adapter_id,
+                "target_asset": next_req.get("target_asset", ""),
+                "method": next_req.get("method", ""),
+                "scheme": next_req.get("scheme", "https"),
+                "host": next_req.get("host") or "",
+                "path": next_req.get("path", ""),
+                "principal": next_req.get("principal", ""),
+                "credential_reference": next_req.get("credential_reference", ""),
+                "request_purpose": next_req.get("request_purpose", ""),
+                "researcher_owned_target": None,
+                "requires_human_checkpoint": True,
+                "dependencies": next_req.get("dependencies", []),
+                "status": "DELEGATED_FOR_ATTESTATION",
+                "opr_tier": opr_tier,
+            }
+            return _finalize(_ok(worker_input["test_id"], observations=[_env_setup_result("PARTIAL", [action])]))
 
     discovery_action_type = next_req.get("discovery_action_type")
     discovery_attempted = next_req.get("discovery_attempted", False)
@@ -242,6 +294,20 @@ def execute_action(worker_input: dict, setup_action, registry=None, transport=No
     registry (Adapter #1 registered) and real env-based credential
     resolution -- tests that need to observe/control a live dispatch pass
     their own mock transport and/or a fixture registry explicitly.
+
+    OPR Slice 1 hardening (additive): `setup_action['status']` still grants
+    zero authorization -- eligibility is still decided exclusively by
+    `preflight_block_reason(worker_input)` below, unchanged. But a status
+    can still *restrict* dispatch without that being a contradiction:
+    `DELEGATED_FOR_ATTESTATION` is a routing-only marker (see
+    `plan_next_action`/`ownership-provenance-resolver/SKILL.md`) that must
+    never itself be treated as something to dispatch -- it names an
+    adapter_id that was already confirmed unregistered by `plan_next_action`,
+    so it would incidentally fail with `ADAPTER_REQUIRED` anyway, but this
+    worker refuses it explicitly rather than relying on that as the only
+    line of defense. Likewise, any status this worker doesn't recognize at
+    all (a future/unknown TEB state, or a garbage value) fails closed here
+    rather than silently falling through to adapter lookup.
     """
     registry = registry if registry is not None else DEFAULT_ADAPTER_REGISTRY
     transport = transport if transport is not None else _no_transport_configured
@@ -256,6 +322,20 @@ def execute_action(worker_input: dict, setup_action, registry=None, transport=No
             (worker_input or {}).get("test_id", "unknown"),
             reason if reason is not None else "INPUT",
             detail="malformed SetupAction"))
+
+    action_status = setup_action.get("status")
+    if action_status not in SETUP_ACTION_STATUSES:
+        return _finalize(_blocked(
+            (worker_input or {}).get("test_id", "unknown"), "SETUP",
+            detail=f"unrecognized SetupAction status {action_status!r} -- refusing to dispatch (fail-closed)",
+            setup_reason_code="UNKNOWN_SETUP_STATUS"))
+    if action_status == "DELEGATED_FOR_ATTESTATION":
+        return _finalize(_blocked(
+            (worker_input or {}).get("test_id", "unknown"), "SETUP",
+            detail="DELEGATED_FOR_ATTESTATION is a routing-only marker -- it can never be dispatched "
+                   "directly; invoke ownership-provenance-resolver, obtain a valid provenance "
+                   "record from it, then re-run PLAN",
+            setup_reason_code="ATTESTATION_REQUIRED_NOT_DISPATCHABLE"))
 
     reason = preflight_block_reason(worker_input)
     if reason is not None:
@@ -395,6 +475,25 @@ class AdapterRegistry:
     def supports(self, platform_id) -> bool:
         return platform_id in self._adapters
 
+    def find_applicable(self, host):
+        """OPR Slice 1 hardening (purely additive -- no existing method's
+        behavior changes): returns the platform_id of the first registered
+        adapter that recognizes `host` as its own via an optional
+        `owns_host(host)` hook, or None. This is the independent,
+        host-content-based lookup ownership-provenance-resolver uses for
+        adapter-precedence defense-in-depth -- it must never trust a
+        caller's (e.g. TEB's) own routing decision about whether a
+        mechanical adapter applies; it re-derives the answer itself from
+        the same registry. An adapter that declares no `owns_host` hook is
+        simply never matched by this lookup (existing or future adapters
+        that don't implement it are neither broken nor silently assumed to
+        match)."""
+        for platform_id, adapter in self._adapters.items():
+            owns_host = getattr(adapter, "owns_host", None)
+            if callable(owns_host) and owns_host(host):
+                return platform_id
+        return None
+
 
 def default_resolve_env_credential(reference):
     """v1 credential resolution: `env:<KEY>` only, read from the process
@@ -475,6 +574,22 @@ class ShopifyAdapter:
     platform_id = SHOPIFY_PLATFORM_ID
     capabilities = AdapterCapabilities({"verify_resource", "create_resource"})
     supported_setup_action_types = frozenset({"VERIFY_STORE", "CREATE_PRODUCT"})
+
+    def owns_host(self, host) -> bool:
+        """OPR Slice 1 hardening (purely additive): the same exact-tenant-
+        subdomain check `execute_setup_action`'s VERIFY_STORE/CREATE_PRODUCT
+        path already enforces below, exposed as its own hook so
+        `AdapterRegistry.find_applicable` (and, through it,
+        ownership-provenance-resolver) can independently ask "does a
+        registered mechanical adapter apply to this host?" without
+        duplicating Shopify-specific host logic outside this class. A bare
+        `myshopify.com` (the platform's own shared domain, never a
+        researcher's individual store) is deliberately excluded here too --
+        the same reasoning that already excludes it from
+        `execute_setup_action`."""
+        normalized = _normalize_shopify_host(host)
+        bare_suffix_forms = {SHOPIFY_HOST_SUFFIX, SHOPIFY_HOST_SUFFIX.lstrip(".")}
+        return bool(normalized) and normalized.endswith(SHOPIFY_HOST_SUFFIX) and normalized not in bare_suffix_forms
 
     def execute_setup_action(self, worker_input: dict, setup_action: dict, transport, resolve_credential) -> dict:
         test_id = worker_input["test_id"]
@@ -802,6 +917,69 @@ class TestLocalSetupActionLifecycle(unittest.TestCase):
     def test_dispatched_completed_error_states_exist_in_vocabulary(self):
         for status in ("DISPATCHED", "COMPLETED", "HUMAN_ACTION_REQUIRED", "BLOCKED", "ERROR"):
             self.assertIn(status, SETUP_ACTION_STATUSES)
+
+    # -- OPR Slice 1 hardening: explicit non-dispatch branch + fail-closed
+    # unknown-status handling (adversarial finding #2) --
+
+    def test_delegated_for_attestation_has_explicit_non_dispatch_branch(self):
+        # Even with a FULLY favorable, freshly-gated WorkerInput (exactly
+        # what a real dispatch requires), a DELEGATED_FOR_ATTESTATION
+        # SetupAction must never be dispatched -- it is routing-only.
+        wi = _base_execute_worker_input()
+        action = {"status": "DELEGATED_FOR_ATTESTATION", "adapter_id": "generic-self-hosted"}
+        result = execute_action(wi, action)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["block_reason"], "SETUP")
+        self.assertEqual(result["observations"][0]["setup_reason_code"],
+                          "ATTESTATION_REQUIRED_NOT_DISPATCHABLE")
+        self.assertEqual(result["requests_made"], [])
+
+    def test_unrecognized_setup_action_status_fails_closed(self):
+        # A future/unknown/garbage status must never be silently treated as
+        # safe to proceed to adapter lookup and dispatch, even with a fully
+        # favorable WorkerInput.
+        wi = _base_execute_worker_input()
+        action = {"status": "SOME_FUTURE_STATE_NOT_YET_DEFINED", "adapter_id": "shopify"}
+        result = execute_action(wi, action)
+        self.assertEqual(result["status"], "BLOCKED")
+        self.assertEqual(result["block_reason"], "SETUP")
+        self.assertEqual(result["observations"][0]["setup_reason_code"], "UNKNOWN_SETUP_STATUS")
+        self.assertEqual(result["requests_made"], [])
+
+    def test_unrecognized_status_blocked_even_when_adapter_unregistered_too(self):
+        # Fails closed on the STATUS itself, not incidentally via
+        # ADAPTER_REQUIRED -- proven by using an adapter_id that would also
+        # fail, then confirming the reason is still the status one (checked
+        # first).
+        wi = _base_execute_worker_input()
+        action = {"status": "TOTALLY_MADE_UP", "adapter_id": "unregistered-platform-x"}
+        result = execute_action(wi, action)
+        self.assertEqual(result["observations"][0]["setup_reason_code"], "UNKNOWN_SETUP_STATUS")
+
+
+class TestAdapterPrecedenceLookup(unittest.TestCase):
+    """OPR Slice 1 hardening (additive): AdapterRegistry.find_applicable /
+    ShopifyAdapter.owns_host -- the independent, host-content-based lookup
+    ownership-provenance-resolver uses for adapter-precedence
+    defense-in-depth (adversarial finding #6)."""
+
+    def test_shopify_owns_its_tenant_subdomain(self):
+        self.assertTrue(ShopifyAdapter().owns_host("researcher-store-a.myshopify.com"))
+
+    def test_shopify_does_not_own_bare_platform_domain(self):
+        self.assertFalse(ShopifyAdapter().owns_host("myshopify.com"))
+
+    def test_shopify_does_not_own_unrelated_host(self):
+        self.assertFalse(ShopifyAdapter().owns_host("127.0.0.1"))
+        self.assertFalse(ShopifyAdapter().owns_host("abc123.ngrok.io"))
+
+    def test_registry_find_applicable_matches_registered_adapter(self):
+        self.assertEqual(
+            DEFAULT_ADAPTER_REGISTRY.find_applicable("researcher-store-a.myshopify.com"), "shopify")
+
+    def test_registry_find_applicable_none_for_opr_eligible_host(self):
+        self.assertIsNone(DEFAULT_ADAPTER_REGISTRY.find_applicable("127.0.0.1"))
+        self.assertIsNone(DEFAULT_ADAPTER_REGISTRY.find_applicable("abc123.ngrok.io"))
 
 
 class TestCanonicalEligibilityFormula(unittest.TestCase):
