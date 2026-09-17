@@ -317,6 +317,31 @@ def run() -> int:
           "output categories, never Phase 8 vulnerability_class values)",
           not any(key.startswith("PARAMETER_") for key in routing_table))
 
+    # K. role-permission-mapper (Skill 15) is a discovery/inventory worker,
+    # same category as endpoint-discovery/graphql-discovery/
+    # javascript-analyzer/parameter-mapper -- it is invoked directly by
+    # name and NEVER needs (or gets) a row in this table. Guards against a
+    # future edit accidentally adding one, which would misroute an
+    # identity/role/permission-inventory action through the
+    # vulnerability-testing dispatch path. Deliberately does not check a
+    # bare "ROLE_" prefix: `ROLE_BOUNDARY_AUTHORIZATION` is an existing,
+    # legitimate api-authorization-testing class unrelated to this worker.
+    check("K. `role-permission-mapper` is NOT a routing target in the canonical "
+          "vulnerability_class table -- it is invoked directly by name, exactly "
+          "like `endpoint-discovery`, `graphql-discovery`, `javascript-analyzer`, "
+          "and `parameter-mapper`",
+          "role-permission-mapper" not in routing_table.values())
+    check("K2. no PERMISSION- or MEMBERSHIP-prefixed string is a canonical "
+          "vulnerability_class key (role-permission-mapper's entity/relationship "
+          "taxonomy -- IDENTITY, ROLE, PERMISSION, ORGANIZATION, TEAM, WORKSPACE, "
+          "ACCOUNT, GROUP, IDENTITY_HAS_ROLE, ROLE_HAS_PERMISSION, etc. -- are "
+          "discovery output categories, never Phase 8 vulnerability_class values)",
+          not any(key.startswith(("PERMISSION_", "MEMBERSHIP_")) for key in routing_table))
+    check("K3. `ROLE_BOUNDARY_AUTHORIZATION` still routes only to "
+          "`api-authorization-testing` -- unaffected by role-permission-mapper's "
+          "own entity/relationship taxonomy sharing the ROLE_ word",
+          routing_table.get("ROLE_BOUNDARY_AUTHORIZATION") == "api-authorization-testing")
+
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1
 
