@@ -46,10 +46,28 @@ otherwise.
    confirmation of what will be tested, against which specific in-scope
    asset, under which specific rule. This repeats whenever scope or test type
    materially changes — not just once at the start of the engagement.
-   Passive/read-only reconnaissance does not require it. Master Orchestrator
-   encodes this in `WorkerInput.human_checkpoint` (`required` / `satisfied`,
-   see `contracts.md`) when delegating a Phase 8 test, and every Phase 8
-   worker must independently verify `human_checkpoint.required == false OR
+   Passive/read-only reconnaissance does not require it — but this exemption
+   covers only zero-network analysis of evidence already on file (e.g.
+   parsing already-captured traffic, JavaScript, or documents; consuming
+   another worker's already-produced output), never a newly dispatched
+   active request to the target. A request being bounded, idempotent, or
+   read-only by design never by itself exempts it from this checkpoint —
+   that requires an explicit, narrower carve-out stated in that request
+   type's own worker contract (as Endpoint Discovery's single-request
+   `REQUEST` mode already states its own rule for itself). Absent such an
+   explicit carve-out, the default is conservative: any active request newly
+   sent to the target requires this checkpoint, however bounded or
+   read-only it is by design. For example, a capability/liveness probe such
+   as `GRAPHQL_TYPENAME_PROBE` (a bounded `{ __typename }` request), a
+   standard schema-introspection request (`GRAPHQL_INTROSPECTION_PROBE`),
+   or a validation/error-suggestion probe against an already-known
+   operation (`GRAPHQL_KNOWN_OPERATION_ERROR_PROBE`) are each still a live
+   dispatch, not reconnaissance, and each requires this checkpoint before
+   being sent — no future GraphQL-discovery worker's contract may declare
+   an exception for them. Master Orchestrator encodes this in
+   `WorkerInput.human_checkpoint` (`required` / `satisfied`, see
+   `contracts.md`) when delegating a Phase 8 test, and every Phase 8 worker
+   must independently verify `human_checkpoint.required == false OR
    human_checkpoint.satisfied == true` before acting — the same
    defense-in-depth expectation as the scope and rule-permission checks in
    invariant #16, not a courtesy the worker may skip because it was

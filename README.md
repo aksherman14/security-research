@@ -34,6 +34,7 @@ Master Orchestrator (controller, owns job_state.json)
         ├── Endpoint Discovery      (between Phase 3 and 4 — OBSERVE inventory; REQUEST is one narrowly-gated action, invoked directly, not a Phase 8 vulnerability worker)
         ├── Attack-Surface Planner  (Phase 4 — build planned_tests matrix)
         ├── Technology Profiler     (Phase 5 — observed tech, not assumptions)
+        ├── GraphQL Discovery       (after Phase 5 — OBSERVE capability mapping; ACTIVE is one of three sanctioned, checkpoint-gated probes, invoked directly, not a Phase 8 vulnerability worker)
         ├── Test Environment Builder(Phase 6 — controlled accounts/objects)
         ├── Ownership Provenance Resolver (invoked when Phase 6 reports DELEGATED_FOR_ATTESTATION — self-hosted/tunnel asset ownership, HUMAN_ATTESTED only)
         │        [Phase 7 — test selection: Master Orchestrator itself]
@@ -83,7 +84,7 @@ contract new workers must follow.
 | Worker | Status |
 |---|---|
 | API authorization testing | added — `.claude/skills/api-authorization-testing/` |
-| GraphQL testing | not yet added |
+| GraphQL *vulnerability* testing | not yet added — GraphQL *capability discovery* (a discovery/inventory worker, not this table's category) is added: `.claude/skills/graphql-discovery/` |
 | OAuth / authentication / session testing | Slice 1 added (PLAN-only, zero network; not yet registered in `contracts.md`'s routing table) — `.claude/skills/oauth-authentication-testing/` |
 | IDOR / BOLA testing | not yet added |
 | Business-logic testing | not yet added |
@@ -102,7 +103,7 @@ git-tracked for audit purposes — except raw, unredacted evidence, which
 ## Repo layout
 
 ```
-.claude/skills/            — the 11 skills described above
+.claude/skills/            — the skills described above
 references/contracts.md    — ProgramContext / JobState / WorkerInput / WorkerResult schemas
 references/safety-invariants.md — canonical safety rules, read by every skill
 workers/README.md          — how to add a new Phase 8 test-type worker

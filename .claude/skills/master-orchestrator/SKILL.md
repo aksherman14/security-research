@@ -317,6 +317,59 @@ Delegate the `ALLOW`-scoped assets. It returns observed technologies, not
 assumptions. Use this to mark tests `SKIPPED_NOT_APPLICABLE` where the tech
 doesn't match.
 
+### GraphQL Discovery (OBSERVE / ACTIVE) — after Phase 5, before Phase 6 → `graphql-discovery`
+Not a numbered phase of its own, exactly like Endpoint Discovery above; runs
+here, after Technology Profiling has flagged any GraphQL-style API surface
+(and after Endpoint Discovery has passively noted any `/graphql`-looking
+path it explicitly never confirmed — see that worker's own carve-out),
+whenever GraphQL capability-mapping evidence is already available or
+explicitly wanted. Delegate the same way as any other phase.
+
+- **OBSERVE performs no network action of any kind** — it mines Technology
+  Profiler's and Endpoint Discovery's already-produced output plus any
+  already-held JS/HTML/traffic/persisted-query evidence for GraphQL-specific
+  signal (named operations, `operationName` values, persisted-query
+  indicators). It never re-derives Technology Profiler's own fingerprinting
+  or Endpoint Discovery's own broad endpoint scanning — it enriches their
+  already-produced conclusions with GraphQL-specific detail.
+- **An ACTIVE dispatch is one of exactly three sanctioned, bounded classes**
+  — `GRAPHQL_TYPENAME_PROBE`, `GRAPHQL_INTROSPECTION_PROBE`, or
+  `GRAPHQL_KNOWN_OPERATION_ERROR_PROBE` (`graphql-discovery/SKILL.md` for the
+  full contract) — never a `vulnerability_class` value, and never routed via
+  the table in `contracts.md`: like `endpoint-discovery`, this is a
+  discovery/inventory worker invoked directly by name (see that table
+  section's own explicit rule against inventing a `vulnerability_class` for
+  a non-vulnerability action). Gate it with the same rigor as a Phase 8
+  test: construct a candidate using the same `planned_tests` fields
+  (`vulnerability_class: ""`), run it through the identical Phase 7 gate,
+  and delegate directly to `graphql-discovery` once it reaches `PLANNED`.
+- **Every ACTIVE class independently requires `SAFETY_CHECKPOINT`** — per
+  `safety-invariants.md` invariant #7's clarification, a bounded, read-only,
+  non-state-changing active GraphQL probe is still a live dispatch, not
+  reconnaissance; no worker-specific carve-out exists, or may ever be
+  added, for any of the three classes. The full pre-dispatch chain is
+  identical to any other active-testing path: Program Rules → Scope Guard →
+  ownership/provenance where applicable (Safe Harbor condition 4,
+  unmodified OPR semantics — cross-test reuse remains prohibited exactly as
+  `ownership-provenance-resolver/SKILL.md` already establishes) → Safe
+  Harbor → `AUTOMATION_PERMISSION` → `SAFETY_CHECKPOINT` →
+  `graphql-discovery`'s own small numeric active-request budget → the
+  rate-limit/cadence governor → dispatch.
+- **One authorization, one request** — identical to Endpoint Discovery's own
+  rule: a single `planned_tests` candidate/`WorkerInput`/checkpoint
+  authorizes exactly the one sanctioned request its `graphql_action_class`
+  selects. A follow-up class (e.g. attempting introspection after a
+  successful typename probe) is a brand-new candidate with its own
+  `test_id`, run through Phase 7 from scratch.
+- **Discovery output never grants permission and is never a
+  `candidate_finding`.** `graphql-discovery` never produces one, regardless
+  of what it observes (introspection enabled, a mutation existing, a hidden
+  field, a dev console, a cross-identity schema difference — all capability
+  observations, never findings). For every capability it surfaces, the only
+  path to an actual vulnerability test remains: discovered capability → a
+  dedicated future worker's own candidate → Scope Guard → Program Rules →
+  Master gate → `PLANNED` → that worker.
+
 ### Phase 6 — Environment Setup → `test-environment-builder`
 Delegate the required accounts/objects from the test matrix. It reports what
 controlled test data exists and what's missing. Prefer researcher-owned test

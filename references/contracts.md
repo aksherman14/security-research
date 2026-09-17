@@ -189,6 +189,28 @@ design and never send a state-changing method. A given worker's own
 bound the contract allows, not a claim that every worker supports every
 value in it.
 
+**`graphql_action_class` (additive, `graphql-discovery` only).** A single,
+optional `WorkerInput` field, following the exact same additive-growth
+pattern the `HEAD`/`OPTIONS` enum extension above and OPR's `ownership_method`
+discriminator (below) already established: harmless and unread by every
+worker except `graphql-discovery`, which uses it (only when `http_method ==
+"POST"`) to select exactly one of three sanctioned active discovery classes
+— `GRAPHQL_TYPENAME_PROBE`, `GRAPHQL_INTROSPECTION_PROBE`, or
+`GRAPHQL_KNOWN_OPERATION_ERROR_PROBE`. See
+`.claude/skills/graphql-discovery/SKILL.md` for the full contract. Two
+further additive, `graphql-discovery`-only fields nest under `environment`
+for the same reason `controlled_objects`' ownership discriminators do:
+`environment.graphql_known_operation` (an already passively-observed
+operation, required and structurally kind-checked for the third class only)
+and `environment.graphql_discovery_budget` (a small numeric active-request
+budget local to this worker — no canonical numeric request-budget primitive
+exists elsewhere in this project for it to reuse). None of these three
+fields is a `vulnerability_class` value, and `graphql-discovery` never
+receives, or needs, a row in the routing table below — it is a
+discovery/inventory worker, invoked directly by name exactly like
+`endpoint-discovery` (see that rule stated explicitly further down this
+file).
+
 ## HumanDecisionRequirement
 
 Canonical, shared structure for a decision that only a human may make. See
