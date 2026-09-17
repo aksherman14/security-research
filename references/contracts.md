@@ -933,3 +933,52 @@ queue. When `pending_count` reaches the ceiling:
 No queue service exists in this repository; Master computes this metadata
 from its own `job_state.json` and applies the ceiling rule directly — see
 `master-orchestrator/SKILL.md`.
+
+## Secret-like value fingerprinting and redaction (shared convention)
+
+Any worker that observes a secret-like value in evidence it processes — a
+token, key, credential, connection string, or other value that must never
+be persisted verbatim — follows this convention rather than inventing its
+own. This generalizes the pattern `oauth-authentication-testing`'s Slice 2A
+`LOCAL_EXECUTE` mode already established and validated for JWT analysis
+(`oauth-authentication-testing/SKILL.md`, "Token fingerprint"); it is
+purely additive and does not change or weaken that worker's existing
+contract — Slice 2A's own `token_fingerprint` already satisfies this
+convention exactly as written there today.
+
+A worker that classifies a secret-like value must never emit the raw value
+itself in `WorkerResult`, `evidence/redacted/`, `job_state.json`, logs, or
+exception text (invariant #13). Instead it emits, for each such value:
+
+- **`fingerprint`** — a one-way, full, untruncated SHA-256 hex digest of
+  the raw value (`"sha256:<hex digest>"`, no HMAC required), letting the
+  same underlying value be correlated across independent observations
+  without ever storing or echoing it. Never a prefix, suffix, partial raw
+  value, or any other reversible encoding. **Fingerprint equality
+  establishes only "the same bytes were observed twice" — it is never
+  evidence of validity, authenticity, or exploitability**, and no worker
+  may treat a fingerprint match as proof a value still works.
+- **`redacted_display`** — a short, non-reversible display form (e.g. a
+  fixed-length masked preview) sufficient for a human reviewer to
+  recognize which observation is being discussed, never sufficient to
+  reconstruct the value.
+- **`evidence_reference`/`source_reference`** — where the value was
+  observed (source artifact, location, evidence file), so a downstream
+  human-reviewed decision can go look at the original evidence under
+  proper authorization, rather than the raw value being copied forward
+  into every consumer.
+
+The output object for a secret-like observation is built by **positive
+construction** — a brand-new object listing exactly these allowlisted
+fields — never by copying the matched raw string and redacting it in
+place, which risks an incomplete redaction step leaking the original
+value by omission of a scrub step rather than by construction. A worker
+following this convention never needs, and must never add, a
+`raw_secret`/`raw_token`/`raw_credential`-shaped field to its own output.
+
+This convention establishes representation only. It says nothing about
+whether a worker may attempt to determine whether a secret-like value is
+still valid — that remains a separate, worker-specific policy decision
+(see each worker's own `SKILL.md`); as of this writing, no worker in this
+project performs credential validity testing, and none may add it merely
+by having adopted this fingerprinting/redaction convention.
