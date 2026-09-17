@@ -342,6 +342,26 @@ def run() -> int:
           "own entity/relationship taxonomy sharing the ROLE_ word",
           routing_table.get("ROLE_BOUNDARY_AUTHORIZATION") == "api-authorization-testing")
 
+    # L. workflow-mapper (Skill 16) is a discovery/inventory worker, same
+    # category as endpoint-discovery/graphql-discovery/javascript-analyzer/
+    # parameter-mapper/role-permission-mapper -- it is invoked directly by
+    # name and NEVER needs (or gets) a row in this table. Guards against a
+    # future edit accidentally adding one, which would misroute a
+    # workflow-definition-inventory action through the vulnerability-testing
+    # dispatch path. No worker currently owns generic business-logic/
+    # workflow-abuse vulnerability classes (refund abuse, cancellation
+    # bypass, etc.) -- this guard also confirms none has been silently
+    # invented under a WORKFLOW_ prefix merely to route this worker.
+    check("L. `workflow-mapper` is NOT a routing target in the canonical "
+          "vulnerability_class table -- it is invoked directly by name, exactly "
+          "like `endpoint-discovery`, `graphql-discovery`, `javascript-analyzer`, "
+          "`parameter-mapper`, and `role-permission-mapper`",
+          "workflow-mapper" not in routing_table.values())
+    check("L2. no WORKFLOW-prefixed string is a canonical vulnerability_class key "
+          "(workflow-mapper's workflow/state/transition taxonomy is a discovery "
+          "output category, never a Phase 8 vulnerability_class value)",
+          not any(key.startswith("WORKFLOW_") for key in routing_table))
+
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1
 
