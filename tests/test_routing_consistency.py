@@ -270,6 +270,53 @@ def run() -> int:
           "matches contracts.md's OAuth/authentication classes (no drift either way)",
           oauth_tokens == oauth_classes)
 
+    # H. graphql-discovery (Skill 12) is a discovery/inventory worker, same
+    # category as endpoint-discovery -- contracts.md's own rule is that such
+    # a worker is invoked directly by name and NEVER needs (or gets) a row
+    # in this table. Guards against a future edit accidentally adding one,
+    # which would misroute a capability-mapping action through the
+    # vulnerability-testing dispatch path.
+    check("H. `graphql-discovery` is NOT a routing target in the canonical "
+          "vulnerability_class table -- it is invoked directly by name, exactly "
+          "like `endpoint-discovery`",
+          "graphql-discovery" not in routing_table.values())
+    check("H2. no GraphQL-prefixed string is a canonical vulnerability_class key "
+          "(GraphQL Discovery's three sanctioned active classes are discovery "
+          "action classes, never Phase 8 vulnerability_class values)",
+          not any(key.startswith("GRAPHQL_") for key in routing_table))
+
+    # I. javascript-analyzer (Skill 13) is a discovery/inventory worker,
+    # same category as endpoint-discovery/graphql-discovery -- it is
+    # invoked directly by name and NEVER needs (or gets) a row in this
+    # table. Guards against a future edit accidentally adding one, which
+    # would misroute a static-analysis/classification action through the
+    # vulnerability-testing dispatch path.
+    check("I. `javascript-analyzer` is NOT a routing target in the canonical "
+          "vulnerability_class table -- it is invoked directly by name, exactly "
+          "like `endpoint-discovery` and `graphql-discovery`",
+          "javascript-analyzer" not in routing_table.values())
+    check("I2. no JAVASCRIPT-prefixed string is a canonical vulnerability_class key "
+          "(javascript-analyzer's observation categories -- ENDPOINT, ROUTE, "
+          "FEATURE_FLAG, CONFIG, POTENTIAL_SECRET, etc. -- are discovery output "
+          "categories, never Phase 8 vulnerability_class values)",
+          not any(key.startswith("JAVASCRIPT_") for key in routing_table))
+
+    # J. parameter-mapper (Skill 14) is a discovery/inventory worker, same
+    # category as endpoint-discovery/graphql-discovery/javascript-analyzer --
+    # it is invoked directly by name and NEVER needs (or gets) a row in this
+    # table. Guards against a future edit accidentally adding one, which
+    # would misroute a parameter-classification action through the
+    # vulnerability-testing dispatch path.
+    check("J. `parameter-mapper` is NOT a routing target in the canonical "
+          "vulnerability_class table -- it is invoked directly by name, exactly "
+          "like `endpoint-discovery`, `graphql-discovery`, and `javascript-analyzer`",
+          "parameter-mapper" not in routing_table.values())
+    check("J2. no PARAMETER-prefixed string is a canonical vulnerability_class key "
+          "(parameter-mapper's location taxonomy -- QUERY, PATH, FORM_FIELD, "
+          "JSON_BODY, GRAPHQL_VARIABLE, HEADER, COOKIE, etc. -- are discovery "
+          "output categories, never Phase 8 vulnerability_class values)",
+          not any(key.startswith("PARAMETER_") for key in routing_table))
+
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1
 
