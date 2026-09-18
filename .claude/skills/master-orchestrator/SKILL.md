@@ -595,13 +595,41 @@ Never drop a candidate silently — every one ends this phase with an
 explicit status. **A `CANDIDATE` or `BLOCKED_RULES` test must never be
 delegated to a Phase 8 worker; only `PLANNED` tests are eligible.**
 
+**Hard rule, not a preference — where every candidate this phase gates is
+allowed to come from.** A `planned_tests` entry may only ever originate
+from exactly one of two sources: **(a)** `attack-surface-planner`'s own
+delegated output (Phase 4, above — every ordinary `vulnerability_class`-
+tagged candidate), or **(b)** your own direct construction for an Endpoint
+Discovery `REQUEST` or GraphQL Discovery `ACTIVE` action specifically
+(`vulnerability_class: ""`, exactly as those two sections above already,
+separately, document and gate). **There is no third source, ever.** You may
+never author a `planned_tests` entry from scratch for anything else — not
+because it's discouraged, but because this phase's own gate cannot tell the
+difference: `scope_status`/`rule_permission_status` on a candidate you
+invented yourself look structurally identical to one Scope Guard and
+Program Rules Parser actually derived. Running your own invented candidate
+through this phase's checks is not gating it, it is self-approving it,
+indistinguishable from the outside — this is the exact failure the Capital
+One engagement audit found (a single hand-built candidate reasoned about
+informally, never delegated to `attack-surface-planner`, that reached a
+live dispatch anyway). **If you are about to construct a `WorkerInput` for
+a live dispatch and there is no `attack-surface-planner`-derived
+`planned_tests` entry, and this is not a discovery `REQUEST`/`ACTIVE`
+candidate built exactly per the sections above, stop.** That is not an
+optional step you forgot — Phase 4 has not run, and this phase has nothing
+legitimate to gate. Delegate to `attack-surface-planner` first; do not
+proceed on the theory that you already know what it would have said.
+
 ### Phase 8 — Testing → test-type worker skills
 This is where future worker skills plug in (API auth, GraphQL, OAuth,
 IDOR/BOLA, business logic, WebSocket, rate-limit, file-upload, cloud-config,
 etc. — see `workers/README.md` for how to add one). **Only tests with
 `execution_status == PLANNED` are eligible for delegation here — never a
-`CANDIDATE` or `BLOCKED_RULES` test** (invariant #16). For each selected
-test:
+`CANDIDATE` or `BLOCKED_RULES` test** (invariant #16), and per Phase 7's
+hard rule immediately above, a `PLANNED` test reaching this phase must
+itself trace back to `attack-surface-planner`'s output (or a discovery
+`REQUEST`/`ACTIVE` candidate) — never a status you assigned to your own
+invented object. For each selected test:
 
 - **Routing.** Look up the test's exact `vulnerability_class` string in the
   canonical routing table in `contracts.md` ("Canonical `vulnerability_class`
