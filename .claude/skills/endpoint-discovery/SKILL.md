@@ -249,6 +249,57 @@ an extra fetch or a scope change.
 Because OBSERVE never sends a request, `requests_made` is always `[]` in an
 OBSERVE result.
 
+## Canonical-host check (before any REQUEST is planned for a new asset)
+
+**Master Orchestrator audit, Fix 4.** The Capital One engagement's single
+approved live request landed on `www.capitaloneshopping.com`, chosen by
+naming-convention guesswork rather than evidence, and burned the entire
+request budget on a 301 redirect to the bare apex `capitaloneshopping.com`
+— confirming a canonicalization detail, not reaching the actual
+application. No canonicalization check existed before that request was
+planned. This section closes that gap.
+
+**Before a REQUEST-mode candidate is ever planned for an asset new to this
+engagement, OBSERVE must first check already-held evidence for a stated or
+inferable canonical host:**
+
+- Already-captured DNS/RDAP/WHOIS results, if this engagement already
+  collected any (a CNAME pointing elsewhere, a WHOIS/RDAP record under a
+  differently-cased or apex/subdomain variant of the asset name).
+- Program-supplied documentation or scope text that states the canonical
+  host explicitly (a program's own scope page naming `example.com` while
+  the researcher was only given `www.example.com`, or vice versa).
+- Prior `EndpointRecord`/`ExcludedReference` evidence from an earlier
+  OBSERVE/REQUEST pass in this same engagement, including a previously
+  recorded 3xx `Location` value from an earlier REQUEST (see "Redirects"
+  below) — a redirect observed once is evidence for every subsequent
+  planning decision about that asset, not just a one-time fact to record
+  and forget.
+
+**If a canonical host is already established by this evidence,** prefer it
+as the `target` for the first REQUEST against this asset, rather than
+guessing between `www.`/apex/other naming variants.
+
+**If no canonical host is established by already-held evidence,** do not
+silently pick one variant and hope. Say so explicitly in this OBSERVE
+result's `warnings`/`follow_up_required`, and the first REQUEST-mode
+candidate planned for this asset must be **explicitly framed as a
+canonicalization hypothesis** — its stated `objective` is "resolve this
+asset's canonical host," not an implicit hope for application content —
+exactly the framing distinction `jobs/job-20260917T221125Z-capitalone-
+testb-anon-get/AUDIT.md` (Part 9) identifies as the gap: stating the
+hypothesis explicitly doesn't change what request gets sent, but it means
+a same-registered-domain redirect response is treated as a **successful,
+informative** canonicalization probe (route the resolved host back through
+Scope Guard per "Redirects" below, then plan a second, separately-gated
+REQUEST against it) rather than as a wasted request that happened to
+reveal a redirect.
+
+**This does not add a request, and does not relax the one-authorization-
+one-request rule below.** It changes only what already-held evidence a
+REQUEST candidate is planned from, and what that candidate is understood to
+be testing for.
+
 ## REQUEST procedure
 
 Send exactly the one request `target`/`http_method` names, once, and stop.
@@ -276,6 +327,9 @@ operations, not disabling legitimate transport protections.
   brand-new candidate that must independently clear Planner → Scope Guard →
   Program Rules → Master gate → checkpoint-if-required from scratch; it
   never inherits this request's `scope_verdict` or `rule_permission_status`.
+  This recorded `Location` also becomes canonical-host evidence for this
+  asset going forward (see "Canonical-host check" above) — a later OBSERVE
+  pass for the same asset must treat it as already-known, not re-guess.
 - **Pagination**: never automatically follow `next` links, cursors,
   continuation tokens, or pagination URLs. Record them only; a follow-up
   needs its own separately planned REQUEST action, never recursive
