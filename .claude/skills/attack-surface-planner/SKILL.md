@@ -219,6 +219,16 @@ Include the full `planned_tests` array as its own top-level key
 (`planned_tests`) in the same file, not just inside `observations`, so
 Master Orchestrator can merge it directly into `job_state.json`.
 
+**Candidate provenance (Master Orchestrator audit, Fix 5).** Before writing
+this output, stamp every entry in `planned_tests` with
+`candidate_provenance_hash` by calling `mint_candidate_provenance`
+(`tests/test_attack_surface_planner.py`) as the literal last step — this
+adds exactly one field and changes nothing else about the candidate. This
+is what lets Master's Phase 7 gate mechanically verify a candidate actually
+came from you, rather than trusting a self-claimed origin field (see
+`references/contracts.md`'s "Candidate provenance"). It does not change
+anything about what you plan or how you plan it.
+
 ## Return to the orchestrator
 
 A short plain-text summary: how many candidates were identified, grouped by

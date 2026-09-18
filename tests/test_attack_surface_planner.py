@@ -25,6 +25,8 @@ Run with: python3 tests/test_attack_surface_planner.py
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sys
 
@@ -39,6 +41,95 @@ from test_routing_consistency import (  # noqa: E402
 )
 
 ROUTING_TABLE = parse_routing_table(CONTRACTS.read_text())
+
+
+# ---------------------------------------------------------------------------
+# Candidate provenance (Master Orchestrator audit, Fix 5). The Fix 1-4 dry
+# run confirmed Phase 7 refuses a Master-hand-constructed candidate that
+# lacks a "legitimate-origin marker" -- but that marker was, until now, a
+# bare field name any caller could self-assert, exactly like a hand-typed
+# {"status": "APPROVED"} was before Fix 1. This extends the identical
+# mint/verify hashing pattern (test_human_control_foundation.py's
+# canonical_decision_hash / verify_decision_provenance, itself already
+# extending test_tier3_bootstrap_authorization.py's canonical_hash) to
+# attack-surface-planner's own CANDIDATE output.
+# ---------------------------------------------------------------------------
+
+# execution_status is excluded because it is Master's own, legitimately-
+# mutated Phase 7 lifecycle field (contracts.md's "CANDIDATE -> PLANNED
+# gate") -- hashing it would break the instant Phase 7 does its documented
+# job of promoting CANDIDATE to PLANNED/SKIPPED_*/BLOCKED_*. Excluding it
+# does not weaken this check: Master already owns that transition
+# exclusively (invariant #16), and nothing about a candidate's identity/
+# classification is affected by which execution_status it currently holds.
+_CANDIDATE_HASH_EXCLUDED_FIELDS = {"candidate_provenance_hash", "execution_status"}
+
+
+def canonical_candidate_hash(candidate: dict) -> str:
+    """Deterministic SHA-256 over a planned_tests CANDIDATE's own fields,
+    excluding candidate_provenance_hash itself (derived FROM this hash) and
+    execution_status (see above). Same algorithm as
+    test_human_control_foundation.py's canonical_decision_hash and
+    test_tier3_bootstrap_authorization.py's canonical_hash -- sort_keys,
+    compact separators, sha256 hexdigest -- not a new convention invented
+    locally."""
+    projection = {k: v for k, v in candidate.items() if k not in _CANDIDATE_HASH_EXCLUDED_FIELDS}
+    canonical_json = json.dumps(projection, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+def mint_candidate_provenance(candidate: dict) -> dict:
+    """The ONE function that legitimately stamps a planned_tests CANDIDATE
+    with candidate_provenance_hash -- called by attack-surface-planner
+    itself as the literal last step before a candidate leaves its
+    WorkerResult. Adds exactly one field; never alters any planning
+    content (vulnerability_class, scope_status, rule_permission_status,
+    etc. are passed through completely unchanged)."""
+    minted = dict(candidate)
+    minted["candidate_provenance_hash"] = canonical_candidate_hash(minted)
+    return minted
+
+
+def verify_candidate_provenance(candidate) -> bool:
+    """The one mechanical check every consumer of a planned_tests CANDIDATE
+    -- Phase 7 above all -- must perform before accepting it as genuinely
+    attack-surface-planner-derived: recompute the hash from the candidate's
+    own current fields and compare. An absent, non-string, or mismatched
+    hash means verification fails -- never accept a candidate on the
+    strength of its own claimed fields, exactly like
+    verify_decision_provenance does for HumanDecisionRequirement (Fix 1)."""
+    if not isinstance(candidate, dict):
+        return False
+    recorded = candidate.get("candidate_provenance_hash")
+    if not recorded or not isinstance(recorded, str):
+        return False
+    return canonical_candidate_hash(candidate) == recorded
+
+
+def phase7_accept_candidate(candidate: dict) -> str:
+    """Reference encoding of master-orchestrator/SKILL.md's Phase 7 gate,
+    including the Fix 3/Fix 5 hard rule: a candidate that does not
+    independently verify as attack-surface-planner-derived is refused
+    before scope/rule checks are even consulted -- regardless of how
+    correct those fields look. Returns exactly one of:
+    REFUSED_NO_LEGITIMATE_ORIGIN | SKIPPED_SCOPE | SKIPPED_RULE |
+    BLOCKED_RULES | PLANNED. (Endpoint Discovery REQUEST / GraphQL
+    Discovery ACTIVE candidates -- master-orchestrator/SKILL.md's other
+    documented exception -- are Master's own direct construction by design
+    and are gated by their own worker's preflight, not this function; this
+    function covers the attack-surface-planner-derived path specifically.)"""
+    if not verify_candidate_provenance(candidate):
+        return "REFUSED_NO_LEGITIMATE_ORIGIN"
+    if candidate.get("scope_status") != "ALLOW":
+        return "SKIPPED_SCOPE"
+    rule_status = candidate.get("rule_permission_status")
+    if rule_status == "PROHIBITED":
+        return "SKIPPED_RULE"
+    if rule_status == "NOT_ESTABLISHED":
+        return "BLOCKED_RULES"
+    if rule_status == "PERMITTED":
+        return "PLANNED"
+    return "REFUSED_NO_LEGITIMATE_ORIGIN"  # unrecognized rule_permission_status -- fail closed
 
 
 def identify_oauth_candidates(evidence: dict) -> list[dict]:
@@ -400,6 +491,92 @@ def run() -> int:
           "anywhere in its fields",
           not any(v is True and k in ("satisfied", "approved") for c in all_candidates
                   for k, v in c.items()))
+
+    # -- P. Candidate provenance (Fix 5) --
+    print("\n-- P. candidate provenance: hand-typed candidates mechanically rejected --")
+
+    base_candidate = {
+        "test_id": "planner-derived-1", "asset": "api.integration.test",
+        "component": "/api/v1/users/{userId}/orders", "vulnerability_class": "BOLA",
+        "http_method": "GET", "prerequisites": [], "required_accounts": [],
+        "required_test_data": [], "risk_level": "medium",
+        "rule_reference": "authorization-boundary testing",
+        "rule_permission_status": "PERMITTED", "scope_status": "ALLOW",
+        "execution_status": "CANDIDATE",
+    }
+
+    hand_typed_no_hash = dict(base_candidate)  # no candidate_provenance_hash at all
+    check("P1. verify_candidate_provenance rejects a hand-typed candidate with no hash at all",
+          verify_candidate_provenance(hand_typed_no_hash) is False)
+    check("P2. phase7_accept_candidate refuses it, despite every scope/rule field "
+          "being individually correct",
+          phase7_accept_candidate(hand_typed_no_hash) == "REFUSED_NO_LEGITIMATE_ORIGIN")
+
+    hand_typed_wrong_hash = dict(base_candidate, candidate_provenance_hash="deadbeef" * 8)
+    check("P3. verify_candidate_provenance rejects a plausible-but-wrong hash",
+          verify_candidate_provenance(hand_typed_wrong_hash) is False)
+    check("P4. phase7_accept_candidate refuses the wrong-hash candidate too",
+          phase7_accept_candidate(hand_typed_wrong_hash) == "REFUSED_NO_LEGITIMATE_ORIGIN")
+
+    minted = mint_candidate_provenance(base_candidate)
+    check("P5. mint_candidate_provenance adds exactly one field (candidate_provenance_hash) "
+          "and changes nothing else",
+          set(minted.keys()) == set(base_candidate.keys()) | {"candidate_provenance_hash"}
+          and all(minted[k] == base_candidate[k] for k in base_candidate))
+    check("P6. verify_candidate_provenance accepts a genuinely minted candidate",
+          verify_candidate_provenance(minted) is True)
+    check("P7. phase7_accept_candidate accepts it through to PLANNED "
+          "(ALLOW + PERMITTED, real hash)",
+          phase7_accept_candidate(minted) == "PLANNED")
+
+    tampered_scope = dict(minted, scope_status="DENY")  # tampered post-mint, hash not recomputed
+    check("P8. tampering scope_status after minting (without re-minting) fails the recompute check",
+          verify_candidate_provenance(tampered_scope) is False
+          and phase7_accept_candidate(tampered_scope) == "REFUSED_NO_LEGITIMATE_ORIGIN")
+
+    tampered_rule = dict(minted, rule_permission_status="PROHIBITED")  # tampered post-mint
+    check("P9. tampering rule_permission_status after minting fails the recompute check",
+          verify_candidate_provenance(tampered_rule) is False)
+
+    tampered_vuln_class = dict(minted, vulnerability_class="SQL_INJECTION")
+    check("P10. tampering vulnerability_class after minting fails the recompute check "
+          "(the exact attack this closes: relabeling a low-risk-looking candidate "
+          "as a different test after the fact)",
+          verify_candidate_provenance(tampered_vuln_class) is False)
+
+    # -- P11-13. execution_status is Master's own legitimate lifecycle field:
+    # promoting CANDIDATE -> PLANNED (or any other Phase 7 outcome) must NOT
+    # break provenance, or Fix 5 would make Phase 7 impossible to complete.
+    promoted = dict(minted, execution_status="PLANNED")
+    check("P11. Master legitimately promoting execution_status (CANDIDATE -> PLANNED) "
+          "after minting does NOT break provenance verification",
+          verify_candidate_provenance(promoted) is True)
+    skipped = dict(minted, execution_status="SKIPPED_RULE")
+    check("P12. Master setting execution_status to any other Phase 7 outcome "
+          "also does not break provenance verification",
+          verify_candidate_provenance(skipped) is True)
+    check("P13. phase7_accept_candidate's own verdict is unaffected by what "
+          "execution_status the candidate already carries when it arrives "
+          "(it is Phase 7's OWN output, never trusted as an input)",
+          phase7_accept_candidate(promoted) == "PLANNED"
+          and phase7_accept_candidate(skipped) == "PLANNED")  # PLANNED here reflects scope/rule
+                                                                # fields only -- Phase 7 recomputes
+                                                                # its own verdict from scratch
+
+    # -- P14. Negative/positive control sweep across scope and rule outcomes,
+    # all against genuinely minted candidates, proving the gate's downstream
+    # logic still works correctly once provenance passes.
+    for scope, rule, expected in [
+        ("DENY", "PERMITTED", "SKIPPED_SCOPE"),
+        ("UNCERTAIN", "PERMITTED", "SKIPPED_SCOPE"),
+        ("ALLOW", "PROHIBITED", "SKIPPED_RULE"),
+        ("ALLOW", "NOT_ESTABLISHED", "BLOCKED_RULES"),
+        ("ALLOW", "PERMITTED", "PLANNED"),
+    ]:
+        c = mint_candidate_provenance(dict(base_candidate, scope_status=scope,
+                                            rule_permission_status=rule))
+        check(f"P14. genuinely minted candidate (scope={scope}, rule={rule}) -> {expected}",
+              phase7_accept_candidate(c) == expected)
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

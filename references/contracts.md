@@ -122,7 +122,8 @@ Owned exclusively by Master Orchestrator; lives at `jobs/<job_id>/job_state.json
       "rule_reference": "",
       "rule_permission_status": "PERMITTED|PROHIBITED|NOT_ESTABLISHED",
       "scope_status": "ALLOW|DENY|UNCERTAIN",
-      "execution_status": "CANDIDATE|PLANNED|RUNNING|PASS|FAIL|FINDING|SKIPPED_RULE|SKIPPED_SCOPE|SKIPPED_NOT_APPLICABLE|BLOCKED_SETUP|BLOCKED_INFORMATION|BLOCKED_RULES|NOT_RUN"
+      "execution_status": "CANDIDATE|PLANNED|RUNNING|PASS|FAIL|FINDING|SKIPPED_RULE|SKIPPED_SCOPE|SKIPPED_NOT_APPLICABLE|BLOCKED_SETUP|BLOCKED_INFORMATION|BLOCKED_RULES|NOT_RUN",
+      "candidate_provenance_hash": ""
     }
   ],
   "test_results": [],
@@ -169,6 +170,40 @@ If `rule_permission_status == PROHIBITED`, the test becomes `SKIPPED_RULE`.
 If it's `NOT_ESTABLISHED` — the rules simply don't address this category —
 the test becomes `BLOCKED_RULES`, never `PLANNED`. Master Orchestrator is
 the only skill that performs this gate (see safety-invariants.md).
+
+**Candidate provenance (Master Orchestrator audit, Fix 5).** The CANDIDATE
+→ PLANNED gate above only checks a candidate's `scope_status`/
+`rule_permission_status` *values* — nothing about that check, by itself,
+establishes that the candidate genuinely came from `attack-surface-planner`
+rather than being hand-constructed by Master itself (a self-invented
+candidate's fields look structurally identical either way). This is the
+exact same shape of gap `provenance_hash` closed for
+`HumanDecisionRequirement` (Fix 1, "Structural provenance" above), applied
+here to `planned_tests` output:
+
+- `candidate_provenance_hash` is a deterministic SHA-256 over the
+  candidate's own canonical JSON (sorted keys, compact separators),
+  excluding only `candidate_provenance_hash` itself and `execution_status`
+  — `execution_status` is excluded because it is Master's own, legitimately
+  mutated field (this exact CANDIDATE → PLANNED transition); hashing it
+  would break the instant Phase 7 does its documented job.
+- The one function that legitimately computes it is
+  `mint_candidate_provenance` (`tests/test_attack_surface_planner.py`),
+  called by `attack-surface-planner` as the literal last step before a
+  candidate leaves its `WorkerResult`.
+- **Phase 7 must independently recompute this hash from the candidate it is
+  about to gate (`verify_candidate_provenance`/`phase7_accept_candidate`,
+  same file) and refuse it — never treat it as `PLANNED`, `SKIPPED_*`, or
+  `BLOCKED_*`, just absent from consideration — on any absent or mismatched
+  hash, before consulting `scope_status`/`rule_permission_status` at all.**
+  A candidate this check refuses is not a new `execution_status` value; it
+  never reaches a `planned_tests` entry Master keeps.
+- The one documented exception is unaffected: Master's own direct
+  construction of an Endpoint Discovery `REQUEST` / GraphQL Discovery
+  `ACTIVE` candidate (`master-orchestrator/SKILL.md`, Phase 7's hard rule)
+  is gated by that worker's own preflight, not this mechanism — this
+  candidate-provenance check applies specifically to the
+  `attack-surface-planner`-derived path.
 
 `http_method` is `""` (not tied to one specific HTTP request) or exactly one
 of `GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE` — the single method this

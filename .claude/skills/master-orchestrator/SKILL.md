@@ -620,6 +620,25 @@ optional step you forgot — Phase 4 has not run, and this phase has nothing
 legitimate to gate. Delegate to `attack-surface-planner` first; do not
 proceed on the theory that you already know what it would have said.
 
+**This is now a mechanical check, not only a prose rule (Fix 5).** Source
+(a) above is verified, not merely declared: every candidate
+`attack-surface-planner` returns carries a `candidate_provenance_hash`
+(`references/contracts.md`, "Candidate provenance") that only
+`mint_candidate_provenance` (`tests/test_attack_surface_planner.py`) can
+legitimately produce. Before treating any candidate as eligible for this
+phase's scope/rule checks, recompute that hash yourself
+(`verify_candidate_provenance`/`phase7_accept_candidate`, same file) and
+refuse the candidate outright — never fall through to `SKIPPED_*` or
+`BLOCKED_*`, just absent from consideration — on any absent or mismatched
+hash. A candidate you constructed by hand, no matter how correct its
+`scope_status`/`rule_permission_status` look, has no way to carry a hash
+that recomputes correctly unless you actually called
+`mint_candidate_provenance` yourself — which is `attack-surface-planner`'s
+own function to call, not yours. Source (b) — your own direct construction
+for an Endpoint Discovery `REQUEST` / GraphQL Discovery `ACTIVE` action —
+is unaffected: that path is gated by the worker's own preflight, exactly as
+already documented above, never by this hash.
+
 ### Phase 8 — Testing → test-type worker skills
 This is where future worker skills plug in (API auth, GraphQL, OAuth,
 IDOR/BOLA, business logic, WebSocket, rate-limit, file-upload, cloud-config,
