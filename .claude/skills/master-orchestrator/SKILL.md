@@ -336,13 +336,55 @@ Delegate the `ALLOW`-scoped assets. It returns observed technologies, not
 assumptions. Use this to mark tests `SKIPPED_NOT_APPLICABLE` where the tech
 doesn't match.
 
-### GraphQL Discovery (OBSERVE / ACTIVE) — after Phase 5, before Phase 6 → `graphql-discovery`
+### JavaScript Analyzer (OBSERVE) — after Phase 5, before GraphQL Discovery → `javascript-analyzer`
+Not a numbered phase of its own, exactly like Endpoint Discovery above; runs
+here, after Phase 5 (Technology Profiling) has identified which `ALLOW`-scoped
+assets have client-side JavaScript/static artifacts worth analyzing, and
+before GraphQL Discovery's own OBSERVE step immediately below (GraphQL
+Discovery's OBSERVE already consumes "already-acquired JavaScript/HTML/
+traffic" for operation-level extraction, and benefits from this worker having
+already run its own classification pass over the same artifacts first — see
+`javascript-analyzer/SKILL.md`'s own "Master Orchestrator integration"
+section, which this entry transcribes). Delegate the same way as any other
+phase, feeding it whatever already-held JS/source-map evidence exists for
+this asset (`jobs/<job_id>/evidence/{raw,redacted}/`, or anything
+Endpoint Discovery's own REQUEST mode or Technology Profiler's passive recon
+already captured) — this worker is v1 PASSIVE-ONLY (no ACTIVE mode exists,
+and it is mechanically incapable of any network dispatch), so there is no
+REQUEST-mode counterpart to gate here, unlike Endpoint Discovery/GraphQL
+Discovery above.
+
+- **Extracts, per already-held evidence:** `ENDPOINT`/`ROUTE` observations
+  (including a `RECONSTRUCTED_EXPRESSION` kind for template-literal `${var}`
+  interpolations — see Parameter Mapper below), `FEATURE_FLAG`/`CONFIG`
+  values, and secret-classified values (raw secret values never leave local
+  analysis; only a classification/location is ever surfaced) — never a
+  vulnerability or authorization conclusion, never credential validation.
+- **Its output is handed forward, never invoked in a cycle back to itself:**
+  fold its `ENDPOINT`/`ROUTE` observations back into a fresh Endpoint
+  Discovery OBSERVE pass for this asset (so they join `EndpointRecord`
+  through Endpoint Discovery's own canonical inventory, never as a second,
+  competing inventory this worker maintains itself), and pass its output
+  forward as input evidence to GraphQL Discovery's OBSERVE step immediately
+  below and to Parameter Mapper further below. Attack-Surface Planner never
+  consumes this worker's raw observations directly — only Endpoint
+  Discovery's/GraphQL Discovery's own downstream output, exactly as it
+  already only consumes Endpoint Discovery's output today.
+- **Discovery output never grants permission and is never a
+  `candidate_finding`** — identical rule to every other discovery worker in
+  this section: raw observation → a dedicated downstream worker's own
+  independently gated ingestion → Attack-Surface Planner candidate → Scope
+  Guard → Program Rules → Master gate → `PLANNED` → a Phase 8 worker.
+
+### GraphQL Discovery (OBSERVE / ACTIVE) — after JavaScript Analyzer, before Phase 6 → `graphql-discovery`
 Not a numbered phase of its own, exactly like Endpoint Discovery above; runs
 here, after Technology Profiling has flagged any GraphQL-style API surface
 (and after Endpoint Discovery has passively noted any `/graphql`-looking
-path it explicitly never confirmed — see that worker's own carve-out),
-whenever GraphQL capability-mapping evidence is already available or
-explicitly wanted. Delegate the same way as any other phase.
+path it explicitly never confirmed — see that worker's own carve-out), and
+after JavaScript Analyzer immediately above has run its own classification
+pass over the same already-held JS/HTML/traffic evidence, whenever GraphQL
+capability-mapping evidence is already available or explicitly wanted.
+Delegate the same way as any other phase.
 
 - **OBSERVE performs no network action of any kind** — it mines Technology
   Profiler's and Endpoint Discovery's already-produced output plus any
@@ -388,6 +430,78 @@ explicitly wanted. Delegate the same way as any other phase.
   path to an actual vulnerability test remains: discovered capability → a
   dedicated future worker's own candidate → Scope Guard → Program Rules →
   Master gate → `PLANNED` → that worker.
+
+### Parameter Mapper (OBSERVE) — after GraphQL Discovery, before Phase 6 → `parameter-mapper`
+Not a numbered phase of its own; runs here because it wants all three of
+Endpoint Discovery's, JavaScript Analyzer's, and GraphQL Discovery's own
+OBSERVE output as evidence (see `parameter-mapper/SKILL.md`'s own "Master
+Orchestrator integration" section, which this entry transcribes). Delegate
+the same way as any other phase. v1 is PASSIVE-ONLY (no ACTIVE mode, no
+network dispatch mechanism of any kind) — there is nothing to gate here.
+
+- **Feeds it:** already-captured HTTP requests/responses, already-retrieved
+  HTML, already-held OpenAPI/Swagger documents, already-held raw GraphQL
+  operation documents, and — the one narrow, structurally-justified JS
+  handoff — **JavaScript Analyzer's own `WorkerResult.observations`**, never
+  raw JavaScript reinterpreted directly as parameters. Concretely: a Skill-13
+  `ROUTE` observation whose `evidence_kind == "RECONSTRUCTED_EXPRESSION"`
+  (a template-literal `${var}` interpolation) has its placeholder name(s)
+  extracted as path-location parameter candidates by Parameter Mapper; every
+  other Skill-13 category (`CONFIG`, `FEATURE_FLAG`, literal `ENDPOINT`,
+  secret-classified values) is never reinterpreted as a parameter. **This is
+  the only documented path from JS evidence into Parameter Mapper — never
+  hand it a raw JavaScript artifact as its primary route/parameter source.**
+  (Parameter Mapper's own contract separately permits it to inspect
+  already-held raw JS narrowly for structures JavaScript Analyzer does not
+  own, such as literal query-string keys — that is this worker's own
+  self-contained capability, not a second routing path you construct.)
+- **Discovery output never grants permission and is never a
+  `candidate_finding`** — identical rule to every other discovery worker in
+  this section.
+
+### Role & Permission Mapper (OBSERVE) — after Parameter Mapper, before Phase 6 → `role-permission-mapper`
+Not a numbered phase of its own; runs here, after Parameter Mapper
+immediately above (see `role-permission-mapper/SKILL.md`'s own "Master
+Orchestrator integration" section, which this entry transcribes). Delegate
+the same way as any other phase. v1 is PASSIVE-ONLY — no ACTIVE mode, no
+network dispatch mechanism of any kind.
+
+- **Feeds it:** already-held, already-parsed OpenAPI/Swagger documents,
+  already-retrieved HTML, and `program_supplied_declarations` (a structured
+  list the program, an API document, or the user directly supplied — see
+  that worker's own "Passive input sources" section for the exact shape).
+  **Never** JavaScript Analyzer's or Parameter Mapper's output — this
+  worker's own contract explicitly excludes `js_analyzer_observations` and
+  `parameter_observations` as recognized evidence keys in v1 (a parameter or
+  route merely *named* `role`/`organization_id`/`/admin` proves only that a
+  name-shaped string exists somewhere else in this engagement's evidence,
+  never that a role/permission entity or relationship exists) — do not
+  invent a handoff from Skills 13/14 into this worker that its own SKILL.md
+  does not define.
+- **Discovery output never grants permission and is never a
+  `candidate_finding`** — identical rule to every other discovery worker in
+  this section.
+
+### Workflow Mapper (OBSERVE) — after Role & Permission Mapper, before Phase 6 → `workflow-mapper`
+Not a numbered phase of its own; runs here, after Role & Permission Mapper
+immediately above and last among Skills 12–16 (see `workflow-mapper/SKILL.md`'s
+own "Master Orchestrator integration" section, which this entry transcribes).
+Delegate the same way as any other phase. v1 is PASSIVE-ONLY — no ACTIVE
+mode, no network dispatch mechanism of any kind.
+
+- **Feeds it:** `program_supplied_declarations`, already-held, already-parsed
+  OpenAPI/Swagger documents, and already-retrieved HTML. Records only
+  workflow-exists, state-exists, direct-transition-exists, and
+  declared-prerequisite-exists claims (a direct state-to-state transition and
+  its declared prerequisites are recorded **only** when a single
+  `program_supplied_declarations` entry directly and explicitly declares
+  it) — never transition execution, prerequisite enforcement, or workflow
+  abuse.
+- **Discovery output never grants permission and is never a
+  `candidate_finding`** — identical rule to every other discovery worker in
+  this section. No dedicated worker for generic workflow-abuse testing
+  exists yet in this project; a capability this worker surfaces stays
+  parked as evidence until one does.
 
 ### Phase 6 — Environment Setup → `test-environment-builder`
 Delegate the required accounts/objects from the test matrix. It reports what
