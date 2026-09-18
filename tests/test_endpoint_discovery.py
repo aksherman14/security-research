@@ -412,6 +412,40 @@ def merge_prior_records(records: dict, prior_endpoint_records) -> None:
                 record["parameters"].append(dict(p))
 
 
+def resolve_canonical_host(evidence: dict, asset: str) -> dict:
+    """Reference implementation of endpoint-discovery/SKILL.md's
+    "Canonical-host check" (Master Orchestrator audit, Fix 4): before a
+    REQUEST-mode candidate is planned for an asset new to this engagement,
+    OBSERVE must first check already-held evidence for a stated or
+    inferable canonical host, rather than guessing between naming variants
+    (the exact failure that burned the Capital One engagement's one
+    approved request confirming a www -> apex redirect instead of reaching
+    application content). Checks, in this order: an explicit program-
+    declared canonical host, a DNS/RDAP/WHOIS-observed canonical host, and
+    a prior REQUEST's own recorded 3xx Location for this exact asset (a
+    redirect observed once is evidence for every subsequent OBSERVE pass on
+    that asset, never a one-time fact to re-guess). Returns
+    `{"status": "ESTABLISHED", "canonical_host": ..., "basis": ...}` or
+    `{"status": "UNKNOWN"}` -- UNKNOWN represents genuine uncertainty; it is
+    never resolved by picking a plausible-looking variant."""
+    declared = evidence.get("program_declared_canonical_host")
+    if declared:
+        return {"status": "ESTABLISHED", "canonical_host": declared, "basis": "PROGRAM_DECLARED"}
+    dns = evidence.get("dns_canonical_host")
+    if dns:
+        return {"status": "ESTABLISHED", "canonical_host": dns, "basis": "DNS_RDAP_WHOIS"}
+    for prior in evidence.get("prior_redirects", []) or []:
+        if not isinstance(prior, dict):
+            continue
+        if prior.get("asset") != asset:
+            continue  # evidence for a DIFFERENT asset is never used to resolve this one
+        location = prior.get("redirect_location", "")
+        if location:
+            return {"status": "ESTABLISHED", "canonical_host": _host_of(location),
+                     "basis": "PRIOR_REDIRECT_LOCATION"}
+    return {"status": "UNKNOWN"}
+
+
 def _scan_for_secrets(value, path: str = "evidence") -> list[str]:
     """Recursively scans nested dicts/lists/strings -- a secret embedded
     inside a nested structure (an OpenAPI 'info' block, a HAR header, a
@@ -561,6 +595,24 @@ def run_observe(worker_input: dict, evidence: dict) -> dict:
     if _scan_for_secrets(evidence):
         warnings.append("secret-like value(s) found in already-held evidence; redacted, never validated")
         follow_up.append("separate authorized review recommended for redacted secret-like value(s)")
+
+    # Canonical-host check (Master Orchestrator audit, Fix 4) -- runs once
+    # per OBSERVE pass, ahead of anything a REQUEST-mode candidate would
+    # later be planned from for this asset.
+    canonical = resolve_canonical_host(evidence, asset)
+    if canonical["status"] == "ESTABLISHED":
+        follow_up.append(
+            f"canonical host for {asset!r} already established as "
+            f"{canonical['canonical_host']!r} (basis: {canonical['basis']}); prefer it as the "
+            f"REQUEST target for this asset rather than guessing between naming variants"
+        )
+    else:
+        warnings.append(
+            f"canonical host for {asset!r} is not established by already-held evidence; the "
+            f"first REQUEST-mode candidate for this asset must be explicitly framed as a "
+            f"canonicalization hypothesis (objective: resolve this asset's canonical host), "
+            f"never an implicit hope for application content"
+        )
 
     return _ok(
         worker_input["test_id"],
@@ -1128,6 +1180,102 @@ def run() -> int:
           "invocation, with no loop/retry that could stretch one "
           "authorization into several",
           run_request_source.count("transport(") == 1)
+
+    # === 45-50. Canonical-host check (Master Orchestrator audit, Fix 4) ===
+    print("\n-- 45-50. canonical-host check --")
+
+    check("45. no canonical-host evidence at all -> UNKNOWN, never guessed",
+          resolve_canonical_host({}, "www.capitaloneshopping.com") == {"status": "UNKNOWN"})
+
+    r45 = run_observe(_base_worker_input(target="www.capitaloneshopping.com"), {})
+    check("45b. run_observe surfaces UNKNOWN canonical host as an explicit warning "
+          "naming the asset, framed as a canonicalization hypothesis requirement -- "
+          "never silently proceeding as if application content were the goal",
+          any("canonical host" in w and "www.capitaloneshopping.com" in w
+              and "canonicalization hypothesis" in w for w in r45["warnings"]))
+
+    check("46. program-declared canonical host is preferred and used verbatim",
+          resolve_canonical_host(
+              {"program_declared_canonical_host": "capitaloneshopping.com"},
+              "www.capitaloneshopping.com",
+          ) == {"status": "ESTABLISHED", "canonical_host": "capitaloneshopping.com",
+                "basis": "PROGRAM_DECLARED"})
+
+    check("47. DNS/RDAP/WHOIS-observed canonical host is used when no program "
+          "declaration exists",
+          resolve_canonical_host(
+              {"dns_canonical_host": "capitaloneshopping.com"}, "www.capitaloneshopping.com",
+          ) == {"status": "ESTABLISHED", "canonical_host": "capitaloneshopping.com",
+                "basis": "DNS_RDAP_WHOIS"})
+
+    check("47b. program-declared host wins over DNS evidence when both are present "
+          "(explicit program statement is the strongest signal)",
+          resolve_canonical_host(
+              {"program_declared_canonical_host": "a.example.test",
+               "dns_canonical_host": "b.example.test"}, "www.example.test",
+          )["canonical_host"] == "a.example.test")
+
+    # 48. a prior REQUEST's own recorded 3xx Location becomes canonical-host
+    # evidence for every later OBSERVE pass on the SAME asset -- exactly the
+    # "redirect observed once is evidence going forward" rule.
+    prior_redirect_evidence = {
+        "prior_redirects": [{"asset": "www.capitaloneshopping.com",
+                              "redirect_location": "https://capitaloneshopping.com/"}],
+    }
+    check("48. a prior recorded redirect Location resolves canonical host on a "
+          "later OBSERVE pass for the same asset",
+          resolve_canonical_host(prior_redirect_evidence, "www.capitaloneshopping.com") ==
+          {"status": "ESTABLISHED", "canonical_host": "capitaloneshopping.com",
+           "basis": "PRIOR_REDIRECT_LOCATION"})
+    r48 = run_observe(_base_worker_input(target="www.capitaloneshopping.com"), prior_redirect_evidence)
+    check("48b. run_observe surfaces the now-established canonical host as a "
+          "preference note, not a warning -- OBSERVE already knows it, so it "
+          "does not re-flag uncertainty it no longer has",
+          not any("canonical host" in w for w in r48["warnings"])
+          and any("canonical host" in f and "capitaloneshopping.com" in f
+                  for f in r48["follow_up_required"]))
+
+    check("49. a prior redirect recorded for a DIFFERENT asset never resolves "
+          "canonical host for this one -- no cross-asset inference",
+          resolve_canonical_host(
+              {"prior_redirects": [{"asset": "other-asset.example.test",
+                                     "redirect_location": "https://other.example.test/"}]},
+              "www.capitaloneshopping.com",
+          ) == {"status": "UNKNOWN"})
+
+    # 50. redirect destination is never treated as in-scope/authorized merely
+    # because the source asset was -- re-confirms 25/26/39's guarantee from
+    # the canonical-host angle: OBSERVE's own in-scope host set is never
+    # silently widened by a recorded redirect Location.
+    r50 = run_observe(
+        _base_worker_input(target="www.capitaloneshopping.com"),
+        {"prior_redirects": [{"asset": "www.capitaloneshopping.com",
+                               "redirect_location": "https://capitaloneshopping.com/"}],
+         "html": '<a href="https://capitaloneshopping.com/apex-only-page">x</a>'},
+    )
+    check("50. the redirect-resolved apex host is NOT added to OBSERVE's own "
+          "in-scope host set -- a same-asset HTML reference to it is still "
+          "excluded, never silently absorbed into inventory",
+          any(e["reason"] == "host not in this engagement's ALLOW-scoped asset list"
+              for e in r50["evidence"])
+          and all(r.get("host") != "capitaloneshopping.com" for r in r50["observations"]))
+    # 50b. re-confirms, directly against run_request's own redirect result
+    # (test 25/26/39 above already proves "followed is False"), that the
+    # follow-up text explicitly requires a distinct, independently-gated
+    # candidate -- never phrased as a shortcut to reuse the original
+    # candidate's authorization.
+    wi_redirect = _base_worker_input(http_method="GET", target="https://www.capitaloneshopping.com/",
+                                      stopping_condition="send this one explicitly permitted GET request and stop")
+    transport_redirect = MockTransport(
+        {("GET", "https://www.capitaloneshopping.com/", "discovery"):
+         {"status_code": 301, "headers": {"Location": "https://capitaloneshopping.com/"}}},
+        max_requests=1)
+    r50b = run_request(wi_redirect, transport_redirect)
+    check("50b. the redirect-destination follow-up text explicitly requires "
+          "an independent, freshly gated candidate before any follow-up, "
+          "and 'no permission inherited' is stated plainly",
+          any("independent" in f and "freshly gated" in f and "no permission inherited" in f
+              for f in r50b["follow_up_required"]))
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

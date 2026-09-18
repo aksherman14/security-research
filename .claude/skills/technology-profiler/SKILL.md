@@ -1,6 +1,6 @@
 ---
 name: technology-profiler
-description: Identifies the actual technologies present on ALLOW-scoped assets (REST, GraphQL, OAuth/OIDC, WebSockets, mobile APIs, SPA frameworks, cloud services, identity systems, third-party integrations) from real observation, never assumption. Invoked by Master Orchestrator during Phase 5, to determine which test-type workers are even applicable.
+description: Identifies the actual technologies present on ALLOW-scoped assets (REST, GraphQL, OAuth/OIDC, WebSockets, mobile APIs, SPA frameworks, cloud services, identity systems, third-party integrations) from real observation, never assumption. Invoked by Master Orchestrator during Phase 4 (moved ahead of Attack-Surface Planning, Master Orchestrator audit, Skills 14–16 integration fix), to determine which test-type workers are even applicable.
 context: fork
 agent: general-purpose
 background: false

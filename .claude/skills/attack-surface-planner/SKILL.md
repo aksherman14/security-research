@@ -1,6 +1,6 @@
 ---
 name: attack-surface-planner
-description: Builds the complete authorized test matrix (planned_tests) for an engagement from ALLOW-scoped assets and confirmed program rules — one entry per candidate test, each with a rule_reference. Invoked by Master Orchestrator during Phase 4. Never plans a test against an asset that isn't already ALLOW.
+description: Builds the complete authorized test matrix (planned_tests) for an engagement from ALLOW-scoped assets and confirmed program rules — one entry per candidate test, each with a rule_reference. Invoked by Master Orchestrator during Phase 5 (moved after Technology Profiling and Skills 12–16, Master Orchestrator audit, Skills 14–16 integration fix). Never plans a test against an asset that isn't already ALLOW.
 context: fork
 agent: general-purpose
 background: false
@@ -24,6 +24,40 @@ assets, `program_context.rules`, and `program_context.eligibility`.
 Only plan tests against assets marked `ALLOW`. If an asset in the input
 isn't explicitly marked `ALLOW`, exclude it and note why in `warnings` —
 don't plan speculatively "in case it turns out to be in scope."
+
+**Optional supplementary evidence keys (Master Orchestrator audit, Skills
+14–16 integration fix).** By the time you're invoked, Master Orchestrator
+has already run Endpoint Discovery OBSERVE, Technology Profiling, and
+Skills 12–16's own OBSERVE steps (`master-orchestrator/SKILL.md`'s
+phase-by-phase lifecycle — Phase 5 now runs after all of these specifically
+so this evidence exists when you do). Your `WorkerInput` may carry any of
+the following as additional top-level keys, passed through verbatim as
+each worker's own existing `WorkerResult`/`ArtifactResult` shape — **never
+a second, competing evidence format you invent**:
+
+- `endpoint_discovery_output` — `endpoint-discovery`'s `EndpointRecord`
+  inventory (already-documented "supplementary context").
+- `technology_profiler_output` — `technology-profiler`'s observed-technology
+  `WorkerResult`.
+- `graphql_discovery_output` — `graphql-discovery`'s OBSERVE `WorkerResult`.
+- `javascript_analyzer_output` — `javascript-analyzer`'s `ArtifactResult`
+  list (used only indirectly, per its own "only documented path" rule —
+  see `parameter-mapper/SKILL.md`; you never reinterpret raw JS yourself).
+- `parameter_mapper_output` — `parameter-mapper`'s `ArtifactResult` list
+  (`ParameterObservation`s).
+- `role_permission_mapper_output` — `role-permission-mapper`'s
+  `ArtifactResult` list (`Entity`/`Relationship` observations).
+- `workflow_mapper_output` — `workflow-mapper`'s `ArtifactResult` list
+  (`WorkflowObservation`/`StateObservation`/`TransitionObservation`s).
+
+Every one of these keys is optional and independently omittable — an
+engagement with no discovery evidence yet plans exactly as it always has,
+from `ALLOW` assets and program rules alone. See "Skills 14–16 evidence →
+planning hypotheses" below for the one, narrow, bounded way any of this
+evidence may influence what you produce — it sharpens which of your
+*existing* categories apply and why; it never adds a vulnerability
+category, never becomes a finding, and never widens what scope/rules
+already permit.
 
 ## What to produce
 
@@ -156,6 +190,102 @@ information only — it is never itself justification for planning an
 attack against that control. If you find yourself about to identify one of
 these as a candidate, don't; note the observation in `warnings` instead
 and move on.
+
+## Skills 14–16 evidence → planning hypotheses
+
+**Master Orchestrator audit, Skills 14–16 integration fix.** Parameter
+Mapper (Skill 14), Role & Permission Mapper (Skill 15), and Workflow
+Mapper (Skill 16) each produce passive, structurally-bounded inventory
+evidence — never a security conclusion (see each worker's own SKILL.md
+"Claim boundary" section). This section is the complete, exhaustive list
+of how that evidence may influence a candidate. Anything not listed here
+is out of bounds: do not invent a new mapping by analogy.
+
+**Hard boundary, repeated because it is the one that matters most: this
+evidence may only sharpen an *already-otherwise-justified* candidate's
+rationale and priority within an *existing* canonical `vulnerability_class`
+— it never creates a new vulnerability_class, never converts an
+observation into a `candidate_finding`, and never causes a candidate to
+skip, weaken, or bypass the ordinary `rule_permission_status`/
+`scope_status` tagging every candidate already gets.** A candidate that
+Skill 14/15/16 evidence helped justify is gated by Master Orchestrator's
+Phase 7/8 exactly like every other candidate — nothing here shortcuts that.
+Evidence must structurally support the candidate; never generate or
+prioritize a candidate merely because a label, parameter name, role name,
+state name, or transition name *contains* a word like "admin", "role",
+"refund", "payment", "delete", or "secret" — that is name-matching, not
+evidence, and this document has never permitted it for any other class.
+
+**Skill 14 (Parameter Mapper) → `BOLA` / `IDOR` / `OBJECT_OWNERSHIP_AUTHORIZATION`
+only.** A `ParameterObservation` with `identifier_classification ==
+"LIKELY_IDENTIFIER"` — a structural classification the worker itself
+already made, never a name you pattern-match yourself — whose
+`ArtifactResult.endpoint_reference` is non-null and resolves to a specific
+endpoint on an `ALLOW` asset you already have an `EndpointRecord` for, is
+evidence that endpoint carries an object-identifier-shaped input worth an
+authorization-boundary test. Use it to justify including (or to sharpen
+the `rationale`/priority of) a `BOLA`/`IDOR`/`OBJECT_OWNERSHIP_AUTHORIZATION`
+candidate for that exact endpoint — never a different endpoint, never a
+different `http_method` than what Endpoint Discovery/GraphQL Discovery
+already established for it. Skill 14 evidence proves only that the
+parameter exists/was declared/was observed; it never proves the endpoint
+accepts arbitrary values, has any authorization effect, or is vulnerable —
+the candidate is a hypothesis to test, not a conclusion. When
+`endpoint_reference` is null (Parameter Mapper couldn't bind the parameter
+to a specific endpoint), record the observation in `warnings` as
+asset-level context only — never manufacture an endpoint-specific
+candidate from an unbound parameter.
+
+**Skill 15 (Role & Permission Mapper) → `VERTICAL_AUTHORIZATION` /
+`ROLE_BOUNDARY_AUTHORIZATION` / `CROSS_TENANT_AUTHORIZATION` /
+`CROSS_ACCOUNT_AUTHORIZATION` only.** Skill 15 never binds an entity or
+relationship to a specific endpoint (its own SKILL.md is explicit: no
+endpoint-association field exists), so its evidence can never make an
+existing candidate more *specific* the way Skill 14's can — it can only
+establish that these categories are genuinely *applicable* to the asset at
+all. A `Relationship` observation of type `IDENTITY_HAS_ROLE`,
+`ROLE_HAS_PERMISSION`, `IDENTITY_MEMBER_OF_ORGANIZATION`,
+`TEAM_BELONGS_TO_ORGANIZATION`, or `IDENTITY_HAS_PERMISSION`, bound to the
+asset via `identity_context`, is evidence that this asset genuinely has a
+role/permission/tenant structure — include the applicable one(s) of these
+four classes as asset-level candidates (never inferred to a specific
+`http_method`/endpoint from this evidence alone) with `rationale` citing
+the specific relationship observation. Skill 15 evidence proves only that
+the identity/role/permission/team/organization structure was declared or
+observed; it never proves effective privilege, that authorization is
+enforced, or that any transitive permission exists — do not describe the
+candidate's rationale in those terms.
+
+**Skill 16 (Workflow Mapper) → `BFLA` only, rationale enrichment, never a
+standalone candidate.** Workflow Mapper also never binds a transition to a
+specific endpoint/operation (same structural absence as Skill 15). No
+dedicated workflow-abuse-testing worker exists in this project, and this
+document does not invent one (`vulnerability_class` stays free text for
+any category without a Phase 8 worker — inventing a fake canonical value
+here would misroute it). A `TransitionObservation` with non-empty
+`declared_prerequisites` is evidence that this asset implements a
+state-changing operation with a declared precondition — cite it only to
+enrich the `rationale` of an asset-level `BFLA` candidate you would
+otherwise already be planning (testing whether that declared prerequisite
+is actually enforced when the underlying function is invoked directly),
+never to spawn a new candidate or a new class on its own. Skill 16
+evidence proves only that the workflow/state/transition/prerequisite was
+declared; it never proves the transition executes that way, that the
+prerequisite is enforced, or that workflow abuse is possible.
+
+**Provenance — every candidate influenced by Skills 14–16 must answer "why
+does this test exist?"** Populate `rationale` (a candidate-local field; add
+it if not already present in your output for this entry) with a plain-text
+reference to the specific observation(s) that justified or sharpened the
+candidate — e.g. the `parameter_name`/`location` from a Skill 14
+observation, the `relationship_type`/`subject_label`/`object_label` from a
+Skill 15 observation, or the `from_state`/`to_state`/`declared_prerequisites`
+from a Skill 16 observation — so Master Orchestrator (and, eventually, a
+human reviewer) can trace the candidate back to real evidence rather than
+trusting an unexplained tag. A candidate with no Skill 14–16 evidence
+behind it is entirely unaffected by this — this is additive documentation
+for the candidates it actually applies to, never a new mandatory field for
+every candidate.
 
 Set `http_method` to the exact HTTP method (`GET|POST|PUT|PATCH|DELETE`)
 this specific candidate would use, when it's a specific request-level test;

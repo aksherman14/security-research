@@ -194,6 +194,27 @@ invalidated by hitting the ceiling.
 API, repo, or URL was supplied. Every testing action passes through the
 phases below, in order, via their dedicated worker skill.
 
+**Discovery invocation discipline (Master Orchestrator audit, Skills
+14–16 integration fix).** The six OBSERVE-mode discovery steps below
+(Endpoint Discovery, JavaScript Analyzer, GraphQL Discovery, Parameter
+Mapper, Role & Permission Mapper, Workflow Mapper) previously each said
+some form of "runs whenever evidence is already available and useful" —
+your own judgment call, with no stated criterion, which meant a
+consistently-run engagement and one that silently skipped every discovery
+worker were both compliant with the same sentence. Each one below now
+states an explicit, checkable applicability condition instead. **When the
+condition holds, invoke the worker — this is no longer optional judgment.
+When it doesn't, do not invoke it, but record why: append one line to
+`jobs/<job_id>/summary.md` naming the worker and
+`NOT_APPLICABLE — <the specific evidence type that's absent>` (e.g.
+`javascript-analyzer: NOT_APPLICABLE — no JS/source-map evidence held for
+this asset`).** This makes "we had no JS to analyze" and "we forgot to run
+the JS analyzer" mechanically distinguishable in the audit trail — the
+same "never drop a candidate silently" discipline Phase 7 already applies
+to every `planned_tests` entry, extended to whether a discovery worker ran
+at all. This changes nothing about each worker's own OBSERVE semantics —
+zero network, evidence-only — only when Master decides to invoke it.
+
 ## How delegation works
 
 Each phase has its own skill under `.claude/skills/`, configured with
@@ -252,11 +273,19 @@ the compatibility bridge above, in addition to (never instead of) the
 `WorkerInput.human_checkpoint` fields workers read.
 
 ### Endpoint Discovery (OBSERVE) — between Phase 3 and Phase 4 → `endpoint-discovery`
-Not a numbered phase of its own (Phases 4–10 keep their existing numbers
-unchanged); this step runs here, after scope is enforced and before
-planning, whenever endpoint discovery evidence is already available and
-useful (program-supplied docs, prior recon, already-captured traffic, etc.
-— see `endpoint-discovery/SKILL.md`). Delegate it the same way as any other
+Not a numbered phase of its own (Phases 6–10 keep their existing numbers
+unchanged; Phase 4 and Phase 5 were swapped — Technology Profiling moved to
+Phase 4 and Attack-Surface Planning moved to Phase 5, see "Phase 4 —
+Technology Profiling" below, so that Planning can consume real technology
+and Skills 12–16 discovery evidence instead of running before any of it
+exists); this step runs here, after scope is enforced and before
+planning. **Applicability condition — run when any of this exists for the
+asset:** program-supplied documentation (OpenAPI/Swagger, scope pages),
+prior recon, already-captured HTTP traffic/HAR, or already-held HTML/JS/
+robots/sitemap content. No qualifying evidence for this asset → do not
+invoke; record `endpoint-discovery: NOT_APPLICABLE — no discovery evidence
+held for this asset` per "Discovery invocation discipline" above. Delegate
+it the same way as any other
 phase, with `WorkerInput.http_method = ""` (this is how the worker knows
 it's OBSERVE, not a live request) and `target` naming the `ALLOW`-scoped
 asset in question. Three things matter here:
@@ -271,7 +300,7 @@ asset in question. Three things matter here:
   If that reference looks worth pursuing, it goes back through Scope Guard
   on its own merits like any other newly discovered asset (invariant #4).
 - **Discovery output can inform planning, but never grants permission.**
-  Pass its endpoint inventory to Attack-Surface Planner in Phase 4 as
+  Pass its endpoint inventory to Attack-Surface Planner in Phase 5 as
   additional signal about the attack surface — Attack-Surface Planner still
   independently identifies and rule-tags every candidate exactly as it
   already does; nothing here shortcuts `rule_permission_status` or the
@@ -321,38 +350,39 @@ of discovery requests instead of one-at-a-time, that is a separate
 mechanism to design later — not something to informally allow here by
 treating one checkpoint as covering more than the one request it named.
 
-### Phase 4 — Attack-Surface Planning → `attack-surface-planner`
-Delegate only `ALLOW`-scoped assets plus the confirmed program rules. It
-returns the full `planned_tests` matrix (per `contracts.md`), every entry
-tagged `execution_status: CANDIDATE` with a `rule_permission_status`
-(`PERMITTED` / `PROHIBITED` / `NOT_ESTABLISHED`). It identifies candidates
-from attack surface and technology alone — it does not and cannot authorize
-them. Merge into `job_state.json` as-is; do not promote anything to
-`PLANNED` here. When Endpoint Discovery OBSERVE output exists for an asset,
-include it as supplementary context in this delegation's input.
-
-### Phase 5 — Technology Profiling → `technology-profiler`
+### Phase 4 — Technology Profiling → `technology-profiler`
 Delegate the `ALLOW`-scoped assets. It returns observed technologies, not
-assumptions. Use this to mark tests `SKIPPED_NOT_APPLICABLE` where the tech
-doesn't match.
+assumptions. Moved ahead of Attack-Surface Planning (Master Orchestrator
+audit, Skills 14–16 integration fix) specifically so Planning can consume
+real technology signal — and, via the discovery workers immediately below
+that themselves depend on this step having run first (`graphql-discovery`'s
+own OBSERVE explicitly wants "Technology Profiling has flagged any
+GraphQL-style API surface" before it runs) — rather than only being able to
+retroactively mark an already-planned test `SKIPPED_NOT_APPLICABLE` after
+the fact. Attack-Surface Planning (now Phase 5, below) still independently
+decides what to plan; this phase only supplies evidence, never a filter it
+applies on Planning's behalf.
 
-### JavaScript Analyzer (OBSERVE) — after Phase 5, before GraphQL Discovery → `javascript-analyzer`
+### JavaScript Analyzer (OBSERVE) — after Phase 4, before GraphQL Discovery → `javascript-analyzer`
 Not a numbered phase of its own, exactly like Endpoint Discovery above; runs
-here, after Phase 5 (Technology Profiling) has identified which `ALLOW`-scoped
+here, after Phase 4 (Technology Profiling) has identified which `ALLOW`-scoped
 assets have client-side JavaScript/static artifacts worth analyzing, and
 before GraphQL Discovery's own OBSERVE step immediately below (GraphQL
 Discovery's OBSERVE already consumes "already-acquired JavaScript/HTML/
 traffic" for operation-level extraction, and benefits from this worker having
 already run its own classification pass over the same artifacts first — see
 `javascript-analyzer/SKILL.md`'s own "Master Orchestrator integration"
-section, which this entry transcribes). Delegate the same way as any other
-phase, feeding it whatever already-held JS/source-map evidence exists for
-this asset (`jobs/<job_id>/evidence/{raw,redacted}/`, or anything
-Endpoint Discovery's own REQUEST mode or Technology Profiler's passive recon
-already captured) — this worker is v1 PASSIVE-ONLY (no ACTIVE mode exists,
-and it is mechanically incapable of any network dispatch), so there is no
-REQUEST-mode counterpart to gate here, unlike Endpoint Discovery/GraphQL
-Discovery above.
+section, which this entry transcribes). **Applicability condition — run
+when qualifying already-held JS/source-map evidence exists** for this
+asset (`jobs/<job_id>/evidence/{raw,redacted}/`, or anything Endpoint
+Discovery's own REQUEST mode or Technology Profiler's passive recon
+already captured). No qualifying JS/source-map evidence → do not invoke;
+record `javascript-analyzer: NOT_APPLICABLE — no JS/source-map evidence
+held for this asset`. Delegate the same way as any other
+phase, feeding it that evidence — this worker is v1 PASSIVE-ONLY (no ACTIVE
+mode exists, and it is mechanically incapable of any network dispatch), so
+there is no REQUEST-mode counterpart to gate here, unlike Endpoint
+Discovery/GraphQL Discovery above.
 
 - **Extracts, per already-held evidence:** `ENDPOINT`/`ROUTE` observations
   (including a `RECONSTRUCTED_EXPRESSION` kind for template-literal `${var}`
@@ -376,15 +406,22 @@ Discovery above.
   independently gated ingestion → Attack-Surface Planner candidate → Scope
   Guard → Program Rules → Master gate → `PLANNED` → a Phase 8 worker.
 
-### GraphQL Discovery (OBSERVE / ACTIVE) — after JavaScript Analyzer, before Phase 6 → `graphql-discovery`
+### GraphQL Discovery (OBSERVE / ACTIVE) — after JavaScript Analyzer, before Phase 5 → `graphql-discovery`
 Not a numbered phase of its own, exactly like Endpoint Discovery above; runs
 here, after Technology Profiling has flagged any GraphQL-style API surface
 (and after Endpoint Discovery has passively noted any `/graphql`-looking
 path it explicitly never confirmed — see that worker's own carve-out), and
 after JavaScript Analyzer immediately above has run its own classification
-pass over the same already-held JS/HTML/traffic evidence, whenever GraphQL
-capability-mapping evidence is already available or explicitly wanted.
-Delegate the same way as any other phase.
+pass over the same already-held JS/HTML/traffic evidence. **Applicability
+condition (OBSERVE) — run when any of this exists:** Technology Profiler
+flagged GraphQL as a present technology, Endpoint Discovery noted a
+`/graphql`-looking path, or already-held JS/HTML/traffic/persisted-query
+evidence contains GraphQL-specific signal. None of that present → do not
+invoke; record `graphql-discovery: NOT_APPLICABLE — no GraphQL signal in
+held evidence for this asset`. (ACTIVE remains separately, explicitly
+gated per "An ACTIVE dispatch..." below — this applicability condition
+governs only whether OBSERVE runs.) Delegate the same way as any other
+phase.
 
 - **OBSERVE performs no network action of any kind** — it mines Technology
   Profiler's and Endpoint Discovery's already-produced output plus any
@@ -431,13 +468,20 @@ Delegate the same way as any other phase.
   dedicated future worker's own candidate → Scope Guard → Program Rules →
   Master gate → `PLANNED` → that worker.
 
-### Parameter Mapper (OBSERVE) — after GraphQL Discovery, before Phase 6 → `parameter-mapper`
+### Parameter Mapper (OBSERVE) — after GraphQL Discovery, before Phase 5 → `parameter-mapper`
 Not a numbered phase of its own; runs here because it wants all three of
 Endpoint Discovery's, JavaScript Analyzer's, and GraphQL Discovery's own
 OBSERVE output as evidence (see `parameter-mapper/SKILL.md`'s own "Master
-Orchestrator integration" section, which this entry transcribes). Delegate
-the same way as any other phase. v1 is PASSIVE-ONLY (no ACTIVE mode, no
-network dispatch mechanism of any kind) — there is nothing to gate here.
+Orchestrator integration" section, which this entry transcribes).
+**Applicability condition — run when any of this exists:** already-captured
+HTTP requests/responses, already-retrieved HTML, already-held OpenAPI/
+Swagger documents, already-held raw GraphQL operation documents, or a
+`RECONSTRUCTED_EXPRESSION`-kind observation from JavaScript Analyzer's own
+output. None of that present → do not invoke; record `parameter-mapper:
+NOT_APPLICABLE — no qualifying request-schema/HTML/OpenAPI/GraphQL evidence
+held for this asset`. Delegate the same way as any other phase. v1 is
+PASSIVE-ONLY (no ACTIVE mode, no network dispatch mechanism of any kind) —
+there is nothing to gate here.
 
 - **Feeds it:** already-captured HTTP requests/responses, already-retrieved
   HTML, already-held OpenAPI/Swagger documents, already-held raw GraphQL
@@ -459,12 +503,18 @@ network dispatch mechanism of any kind) — there is nothing to gate here.
   `candidate_finding`** — identical rule to every other discovery worker in
   this section.
 
-### Role & Permission Mapper (OBSERVE) — after Parameter Mapper, before Phase 6 → `role-permission-mapper`
+### Role & Permission Mapper (OBSERVE) — after Parameter Mapper, before Phase 5 → `role-permission-mapper`
 Not a numbered phase of its own; runs here, after Parameter Mapper
 immediately above (see `role-permission-mapper/SKILL.md`'s own "Master
-Orchestrator integration" section, which this entry transcribes). Delegate
-the same way as any other phase. v1 is PASSIVE-ONLY — no ACTIVE mode, no
-network dispatch mechanism of any kind.
+Orchestrator integration" section, which this entry transcribes).
+**Applicability condition — run when any of this exists:** already-held,
+already-parsed OpenAPI/Swagger documents with role/permission-shaped
+declarations, already-retrieved HTML with such declarations, or any
+`program_supplied_declarations` entry of `ENTITY`/`RELATIONSHIP` kind. None
+of that present → do not invoke; record `role-permission-mapper:
+NOT_APPLICABLE — no role/permission-shaped declarations held for this
+asset`. Delegate the same way as any other phase. v1 is PASSIVE-ONLY — no
+ACTIVE mode, no network dispatch mechanism of any kind.
 
 - **Feeds it:** already-held, already-parsed OpenAPI/Swagger documents,
   already-retrieved HTML, and `program_supplied_declarations` (a structured
@@ -482,12 +532,17 @@ network dispatch mechanism of any kind.
   `candidate_finding`** — identical rule to every other discovery worker in
   this section.
 
-### Workflow Mapper (OBSERVE) — after Role & Permission Mapper, before Phase 6 → `workflow-mapper`
+### Workflow Mapper (OBSERVE) — after Role & Permission Mapper, before Phase 5 → `workflow-mapper`
 Not a numbered phase of its own; runs here, after Role & Permission Mapper
 immediately above and last among Skills 12–16 (see `workflow-mapper/SKILL.md`'s
 own "Master Orchestrator integration" section, which this entry transcribes).
-Delegate the same way as any other phase. v1 is PASSIVE-ONLY — no ACTIVE
-mode, no network dispatch mechanism of any kind.
+**Applicability condition — run when any of this exists:** any
+`program_supplied_declarations` entry of `WORKFLOW`/`STATE`/`TRANSITION`
+kind, or already-held, already-parsed OpenAPI/Swagger documents with a
+status/state-named enum. None of that present → do not invoke; record
+`workflow-mapper: NOT_APPLICABLE — no workflow/state declarations held for
+this asset`. Delegate the same way as any other phase. v1 is PASSIVE-ONLY —
+no ACTIVE mode, no network dispatch mechanism of any kind.
 
 - **Feeds it:** `program_supplied_declarations`, already-held, already-parsed
   OpenAPI/Swagger documents, and already-retrieved HTML. Records only
@@ -500,8 +555,54 @@ mode, no network dispatch mechanism of any kind.
 - **Discovery output never grants permission and is never a
   `candidate_finding`** — identical rule to every other discovery worker in
   this section. No dedicated worker for generic workflow-abuse testing
-  exists yet in this project; a capability this worker surfaces stays
-  parked as evidence until one does.
+  exists yet in this project, so this evidence never spawns a new
+  vulnerability class; per Phase 5 immediately below (Master Orchestrator
+  audit, Skills 14–16 integration fix), it may only enrich the rationale of
+  an already-independently-justified `BFLA` candidate — it is no longer
+  entirely unconsumed, but it still never becomes a candidate by itself.
+
+### Phase 5 — Attack-Surface Planning → `attack-surface-planner`
+Delegate the `ALLOW`-scoped assets, the confirmed program rules, and —
+**Master Orchestrator audit, Skills 14–16 integration fix** — every OBSERVE
+result gathered above for those assets: Endpoint Discovery's
+`EndpointRecord`/`ExcludedReference` inventory, Technology Profiler's
+observed-technology output, and Skills 12–16's own `WorkerResult`s
+(GraphQL Discovery, JavaScript Analyzer, Parameter Mapper, Role & Permission
+Mapper, Workflow Mapper) — pass each one through verbatim as its own input
+key (see `attack-surface-planner/SKILL.md`'s Input section for the exact
+key names); never repackage or reshape them into a new evidence format.
+This is *why* this phase now runs after every discovery worker above
+instead of immediately after Scope Enforcement (Phases 4 and 5 were swapped
+for exactly this reason — see "Phase 4 — Technology Profiling" above): none
+of this evidence existed yet under the old ordering, so Attack-Surface
+Planner could never actually consume it despite Skills 13–16 being wired in
+by name (Master Orchestrator audit, Fix 2) — wiring a worker into the
+sequence and giving its output somewhere to go are two different gaps, and
+this phase move closes the second one.
+
+It returns the full `planned_tests` matrix (per `contracts.md`), every entry
+tagged `execution_status: CANDIDATE` with a `rule_permission_status`
+(`PERMITTED` / `PROHIBITED` / `NOT_ESTABLISHED`). It identifies candidates
+from attack surface and technology alone — it does not and cannot authorize
+them. Merge into `job_state.json` as-is; do not promote anything to
+`PLANNED` here.
+
+**Skills 14–16 evidence forms bounded hypotheses only, never findings, and
+never a new vulnerability class.** `attack-surface-planner/SKILL.md`'s own
+"Skills 14–16 evidence → planning hypotheses" section is the authoritative
+contract for exactly how Parameter Mapper/Role & Permission Mapper/Workflow
+Mapper evidence may sharpen an existing candidate's `rule_reference`-eligible
+category (identifier-shaped parameter evidence strengthens `BOLA`/`IDOR`/
+`OBJECT_OWNERSHIP_AUTHORIZATION`; role/permission relationship evidence
+strengthens `VERTICAL_AUTHORIZATION`/`ROLE_BOUNDARY_AUTHORIZATION`/
+`CROSS_TENANT_AUTHORIZATION`/`CROSS_ACCOUNT_AUTHORIZATION`; workflow
+transition/declared-prerequisite evidence strengthens `BFLA`) — you do not
+re-derive or second-guess that mapping here; you only supply the evidence
+and merge the resulting `planned_tests` array exactly as you already do.
+Verify, when reviewing what Attack-Surface Planner returns, that every
+candidate whose `rationale`/`evidence_references` cites Skill 14/15/16
+evidence traces to a real observation in the evidence you actually passed
+it — never accept a candidate that cites evidence you didn't supply.
 
 ### Phase 6 — Environment Setup → `test-environment-builder`
 Delegate the required accounts/objects from the test matrix. It reports what
@@ -549,21 +650,67 @@ user "would" attest rather than recording what they actually said, stop and
 ask.
 
 **Tier 3 corroboration (`CorroborationExecutor`) is gated exactly like any
-other live request, plus two independent, additional decisions.** When a
-Tier 3 record's nonce-echo corroboration needs the actual round trip, you
-dispatch that one pinned request through `CorroborationExecutor` only after
-the same pre-dispatch sequence any other live request requires (Scope Guard
-→ Safe Harbor → the rate-limit/cadence governor → human checkpoint), **and**
-only once you have separately recorded both an `AUTOMATION_PERMISSION` and
-a `SAFETY_CHECKPOINT` `HumanDecisionRequirement` as `APPROVED` for this
-exact candidate — neither substitutes for the other, and neither is
-something `CorroborationExecutor` (or `ownership-provenance-resolver`) may
-ever grant itself. Its resulting evidence never becomes a `FindingCandidate`
-and never on its own establishes ownership — it is stage (b) of OPR's
-nonce-echo corroboration only; OPR still independently re-derives whether
-the evidence actually corroborates (stage c) before it will ever mint a
-Tier 3 record, and Safe Harbor still independently re-validates that record
-before condition 4 can resolve.
+other live request, plus two independent, additional decisions — and its
+own condition-4 ownership now resolves through a distinct, narrower
+bootstrap path, never the ordinary one.** Naively requiring the same
+`HUMAN_ATTESTED` ownership path condition 4 uses for every other request
+would be circular here: that path needs an already-verified nonce-echo
+corroboration entry, which only this dispatch can produce. See
+`references/contracts.md`'s "A third, narrower discriminator" and
+`safe-harbor-authorization-verifier/SKILL.md`'s "Ownership input boundary"
+for the full contract; the clean-state sequence, in exact order, is:
+
+1. **Locality classification** (`ownership-provenance-resolver`, zero
+   network): the endpoint/origin pair must independently classify as
+   `TIER_3_TUNNEL` — never inferred from hostname text alone.
+2. **Human attestation fields** (`purpose`, `control_basis`,
+   `human_attester`, `egress_beyond_loopback_excluded == true`) recorded
+   through your own `HUMAN_DECISION_CHANNEL`, at the literal moment the
+   user gives them — same discipline as every other human-controlled
+   decision.
+3. **Scope Guard** returns `ALLOW` for the exact bootstrap request (method
+   + scheme + host + port + path) — a distinct scope decision from
+   whatever candidate the corroboration is ultimately in service of, never
+   inferred from that candidate's own scope.
+4. **Program rules** affirmatively state `PERMITTED` for that exact
+   bootstrap request, as its own, separately-authorized action with its
+   own request budget — never inferred from, or drawn against, a different
+   candidate's existing budget.
+5. **Rate-Limit/Cadence Governor** returns `CONTINUE` against that
+   independently-tracked bootstrap budget.
+6. **Engagement-wide `AUTOMATION_PERMISSION`** — `APPROVED`,
+   `applies_to == job_id` (the same, single, engagement-wide decision that
+   gates every other live dispatch in this job; not a second one).
+7. **Candidate-specific `AUTOMATION_PERMISSION`** and **candidate-specific
+   `SAFETY_CHECKPOINT`** — both freshly `APPROVED`, both `applies_to` the
+   exact bootstrap candidate — neither substitutes for the other, and
+   neither is something `CorroborationExecutor` (or
+   `ownership-provenance-resolver`) may ever grant itself.
+8. **Mint a `Tier3BootstrapAuthorization`** (`mint_tier3_bootstrap_authorization`,
+   `tests/test_tier3_bootstrap_authorization.py`) from steps 1–7 — fails
+   closed if any input is missing, malformed, mismatched, or stale.
+9. **Safe Harbor resolves condition 4** for the bootstrap candidate via the
+   `TIER3_BOOTSTRAP_ATTESTED` discriminator (step 8's authorization),
+   `AUTHORIZED` only if every other condition also holds.
+10. Only now do you **dispatch the one pinned request through
+    `CorroborationExecutor`**. Its resulting evidence never becomes a
+    `FindingCandidate` and never on its own establishes ownership — it is
+    stage (b) of OPR's nonce-echo corroboration only; OPR still
+    independently re-derives whether the evidence actually corroborates
+    (stage c) before it will ever mint a real Tier 3
+    `OwnershipProvenanceRecord`.
+11. Once that real record exists, **Safe Harbor re-validates it under the
+    ordinary `HUMAN_ATTESTED` path** (unchanged) before condition 4 can
+    resolve for the actual vulnerability-test candidate this corroboration
+    was in service of. The `Tier3BootstrapAuthorization` from step 8 is
+    never itself reusable as that evidence, and never authorizes anything
+    beyond step 10's one request.
+
+The ordinary vulnerability-test path (Phase 7/8, every worker other than
+`CorroborationExecutor`) is completely unchanged by this — it never sees or
+needs a `TIER3_BOOTSTRAP_ATTESTED` object; only a controlled object
+specifically bound to a `CorroborationExecutor` bootstrap candidate ever
+does.
 
 ### Phase 7 — Test Selection
 You do this step yourself (no dedicated worker), and you are the **only**
@@ -598,7 +745,7 @@ delegated to a Phase 8 worker; only `PLANNED` tests are eligible.**
 **Hard rule, not a preference — where every candidate this phase gates is
 allowed to come from.** A `planned_tests` entry may only ever originate
 from exactly one of two sources: **(a)** `attack-surface-planner`'s own
-delegated output (Phase 4, above — every ordinary `vulnerability_class`-
+delegated output (Phase 5, above — every ordinary `vulnerability_class`-
 tagged candidate), or **(b)** your own direct construction for an Endpoint
 Discovery `REQUEST` or GraphQL Discovery `ACTIVE` action specifically
 (`vulnerability_class: ""`, exactly as those two sections above already,
@@ -616,7 +763,7 @@ live dispatch anyway). **If you are about to construct a `WorkerInput` for
 a live dispatch and there is no `attack-surface-planner`-derived
 `planned_tests` entry, and this is not a discovery `REQUEST`/`ACTIVE`
 candidate built exactly per the sections above, stop.** That is not an
-optional step you forgot — Phase 4 has not run, and this phase has nothing
+optional step you forgot — Phase 5 has not run, and this phase has nothing
 legitimate to gate. Delegate to `attack-surface-planner` first; do not
 proceed on the theory that you already know what it would have said.
 
@@ -638,6 +785,35 @@ own function to call, not yours. Source (b) — your own direct construction
 for an Endpoint Discovery `REQUEST` / GraphQL Discovery `ACTIVE` action —
 is unaffected: that path is gated by the worker's own preflight, exactly as
 already documented above, never by this hash.
+
+**Selection ordering among already-eligible candidates (Master Orchestrator
+audit, information-gain policy).** When more than one `PLANNED` candidate
+is ready for Phase 8 dispatch at the same time, this ordering applies —
+and applies **only after** every gate above (scope, rule permission,
+Safe Harbor, human approval, PII stop conditions, other-user protections,
+request budgets, cadence, state-change restrictions) has already made each
+candidate individually eligible. **This is a tie-breaker among permitted
+candidates, never a reason to run, skip, escalate, or reorder past any of
+those gates.** A `PROHIBITED`/`NOT_ESTABLISHED`/`DENY`/insufficiently-
+approved candidate stays exactly that regardless of how much it would
+teach you — nothing below ever compensates for missing authorization.
+Among candidates that are otherwise equally eligible, prefer, in this
+order:
+1. A candidate already fully answerable from already-held evidence
+   (Skills 12–16's OBSERVE output, prior REQUEST results) over one that
+   requires new network acquisition.
+2. Lower target interaction over higher: fewer requests, read-only over
+   state-changing, lower identity/PII sensitivity, evidence that's
+   reusable across multiple candidates over single-use evidence, and a
+   candidate that enables more downstream analysis (e.g. resolves a
+   canonical-host hypothesis other candidates are waiting on) over one
+   that doesn't.
+This is deliberately a simple preference ordering, not a scoring model —
+it exists to avoid a same-registered-domain canonicalization request or a
+redundant re-discovery request queue-jumping ahead of a genuinely
+higher-value, already-permitted test, nothing more. If two candidates tie
+on all of the above, any consistent order is fine; do not spend effort
+building a finer-grained ranking than this.
 
 ### Phase 8 — Testing → test-type worker skills
 This is where future worker skills plug in (API auth, GraphQL, OAuth,
@@ -678,6 +854,58 @@ invented object. For each selected test:
   Master never bypasses or reinterprets that capability limit on its
   behalf, the same way Phase 6's `test-environment-builder` PLAN/EXECUTE
   split (above) is never worked around either.
+- **Candidate provenance re-verification, immediately before dispatch
+  construction, before any other Phase 8 check (Master Orchestrator audit,
+  Fix 2).** Fix 5 verified `candidate_provenance_hash` exactly once, at
+  Phase 7 promotion — nothing re-verified it at the actual moment of
+  dispatch, and an ordinary `attack-surface-planner`-derived candidate can
+  sit `PLANNED` in `job_state.json` for an arbitrary amount of time (a
+  human-checkpoint round trip, a long-running engagement) before its Phase 8
+  turn comes up. Recompute the hash yourself — the identical
+  `verify_candidate_provenance`/`phase8_predispatch_verify_candidate`
+  function Fix 5 already uses at Phase 7
+  (`tests/test_attack_surface_planner.py`), called again here, right before
+  you construct this test's `WorkerInput`. This single recompute already
+  covers every field that matters (it hashes the whole candidate except
+  `candidate_provenance_hash` itself and `execution_status`) — `asset`,
+  `component`, `http_method`, `vulnerability_class`, `scope_status`,
+  `rule_permission_status`, `rationale`, and `evidence_references` are all
+  included by construction; there is no separate per-field check to
+  maintain. **On any absent, malformed, or mismatched hash: fail closed.
+  Do not dispatch. Do not call `mint_candidate_provenance` yourself to
+  "repair" it — that is `attack-surface-planner`'s function alone to call,
+  and Master minting its own replacement hash would let Master launder its
+  own tampering (or a stale/corrupted record) back into something that
+  looks legitimate, defeating the entire point of Fix 5.** Return the
+  candidate to Phase 7 (re-run `phase7_accept_candidate` against the
+  now-suspect entry, which will itself refuse it on the same mismatch) or,
+  if the underlying evidence has genuinely changed, all the way back to
+  Phase 5 for a fresh `attack-surface-planner` delegation and a fresh mint.
+  Also confirm `execution_status == "PLANNED"` here, not merely a passing
+  hash — a genuinely-minted `CANDIDATE` that never actually cleared Phase 7
+  must still never dispatch.
+  - **What this does and does not protect.** `candidate_provenance_hash`
+    covers the `planned_tests` entry itself — not the full `WorkerInput` you
+    are about to construct from it. Three other live-dispatch dimensions
+    are independently protected elsewhere, re-checked fresh on every single
+    dispatch (never only once, unlike the gap this fix closes): request
+    budget/cadence (`rate-limit-cadence-governor`, invoked fresh below,
+    every time), ownership/`environment.controlled_objects`
+    (`safe-harbor-authorization-verifier`'s condition 4, which independently
+    re-validates the referenced `OwnershipProvenanceRecord`/
+    `Tier3BootstrapAuthorization` hash every time it runs, not only once),
+    and `human_checkpoint.satisfied` (the "Safety checkpoint compatibility
+    bridge" above, which you may only ever project from a freshly-verified
+    `APPROVED` `SAFETY_CHECKPOINT` decision). **One dimension is not
+    currently bound to anything: `WorkerInput.objective` and
+    `.stopping_condition` are free text you write at Phase 8 construction
+    time, covered by no hash and cross-checked against nothing — Master
+    could in principle write a divergent objective/stopping condition at
+    dispatch time without any mechanical check catching the drift.** This is
+    a known, narrower residual gap (Master Orchestrator audit, Fix 2) — it
+    affects only descriptive/stopping-condition text, never the actual
+    target/method/scope/rule fields that gate whether and how a request may
+    be sent, all of which are covered by the hash above.
 - Re-verify `scope_status == ALLOW` and `rule_permission_status ==
   PERMITTED` immediately before running it — don't rely on a check from
   several phases ago. If there's genuine reason to doubt the verdict still

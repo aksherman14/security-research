@@ -123,6 +123,8 @@ Owned exclusively by Master Orchestrator; lives at `jobs/<job_id>/job_state.json
       "rule_permission_status": "PERMITTED|PROHIBITED|NOT_ESTABLISHED",
       "scope_status": "ALLOW|DENY|UNCERTAIN",
       "execution_status": "CANDIDATE|PLANNED|RUNNING|PASS|FAIL|FINDING|SKIPPED_RULE|SKIPPED_SCOPE|SKIPPED_NOT_APPLICABLE|BLOCKED_SETUP|BLOCKED_INFORMATION|BLOCKED_RULES|NOT_RUN",
+      "rationale": "",
+      "evidence_references": [],
       "candidate_provenance_hash": ""
     }
   ],
@@ -399,6 +401,46 @@ narrower, lifecycle-mutable object:
   the entire point; it does not stop an adversary with source-code access
   who deliberately reimplements the same hash function by hand — but doing
   that *is* calling the real function, not bypassing it.
+
+**Human-origin authentication — reviewed, not solved (Master Orchestrator
+audit, integration-fix review).** This review looked specifically for an
+existing, authoritative event/tool boundary this project could bind
+`HumanDecisionRequirement` to — something representing an actual human
+response that Master itself cannot mint, distinct from the file-based
+integrity check above. **None exists in this project's current
+architecture.** The genuine human-turn boundary lives one layer up, in the
+host agent harness's own transcript (a real user-authored chat turn or a
+tool-response payload the harness itself populates, which the assistant
+process cannot forge) — but nothing in this repository's file-based data
+model (`job_state.json`, the mint/verify functions above) has any
+visibility into that transcript or reads from it. Every function in this
+project — `create_decision_request`, `transition_decision`,
+`verify_decision_provenance`, and every consumer — operates purely on JSON
+content Master itself chooses to write; there is no second, independent
+process in this repository that observes the harness transcript and
+attests to it. Building one would be a genuine architecture change (a
+separate, harness-transcript-reading verifier, external to Master's own
+write path) — out of scope for this review, and not attempted here,
+specifically to avoid manufacturing false confidence: adding another
+value Master itself computes and stores (a second unkeyed hash, a nonce
+kept beside the record, a self-signed token) would not close this gap, it
+would only add a second thing indistinguishable in kind from the first.
+**Accurate summary of what `provenance_hash` protects today:** accidental
+hand-typing/omission, post-mint field tampering (including the new
+`rationale`/`evidence_references` fields — see "Candidate provenance"
+below), cross-test/cross-action/cross-decision-type reuse (via `applies_to`
+and `decision_type`, independently checked by every consumer). **What it
+does not protect against:** Master itself, in good or bad faith,
+fabricating an entire `HumanDecisionRequirement` end-to-end and correctly
+computing its own hash — the record would verify cleanly because nothing
+external to Master's own write attests that `decided_via_channel ==
+"human_decision_input"` corresponds to a real human turn. This remains a
+standing P1, not a P0, because the fabrication scenario requires Master
+itself to misrepresent what happened — the same trust boundary every other
+prose instruction in this project already rests on (e.g. "you are the
+designated human-decision-input path," "never author the JSON object by
+hand") — rather than a bypass an external actor could exploit without
+Master's own cooperation.
 
 ## Automation permission and policy snapshots
 
@@ -680,6 +722,48 @@ discriminator never satisfies 3a's ownership condition by itself, even
 though it remains sufficient for every other worker's own
 `researcher_controlled` check above. This is an additive requirement local
 to 3a's own boundary, not a change to the generic rule in this section.
+
+**A third, narrower discriminator — `TIER3_BOOTSTRAP_ATTESTED`.** Ordinary
+condition 4 has exactly two ways to resolve `true` for a general candidate
+(above). A single, structural exception exists for one specific, otherwise
+unreachable case: minting a Tier 3 `HUMAN_ATTESTED` `OwnershipProvenanceRecord`
+requires an already-verified nonce-echo corroboration entry
+(`ownership-provenance-resolver/SKILL.md`), which can only be produced by
+dispatching `CorroborationExecutor` — and that dispatch is itself gated
+exactly like any other live request, including condition 4
+(`master-orchestrator/SKILL.md`, "Tier 3 corroboration"). Condition 4 would
+therefore have nothing to point to for the one request whose entire purpose
+is to produce the evidence condition 4 eventually needs.
+
+`TIER3_BOOTSTRAP_ATTESTED` closes this gap without touching ordinary
+condition 4 semantics: a third `ownership_method` value, recognized by 3a
+**only** for a `controlled_objects` entry whose `candidate_id` and
+`action_class` exactly match a validated `Tier3BootstrapAuthorization` (see
+`tests/test_tier3_bootstrap_authorization.py`) — a distinct object type,
+never an `OwnershipProvenanceRecord`, never accepted by
+`ownership-provenance-resolver`'s own mint/validate functions as
+`HUMAN_ATTESTED` evidence or a substitute provenance method, and never
+added to this project's `PROVENANCE_METHODS`. It authorizes **only** the
+exact `(job_id, test_id, candidate_id, action_class, approved_endpoint)`
+tuple it was minted for — never an ordinary vulnerability-test dispatch,
+never a different candidate (including reuse against another already-
+`PLANNED` test's own dispatch), and never anything beyond the single
+pinned `CorroborationExecutor` bootstrap request. Minting one requires,
+all explicit: mechanical `TIER_3_TUNNEL` locality classification with a
+genuinely loopback declared origin; exact job/test/candidate/action-class
+binding; `purpose`/`control_basis`/`human_attester`; `egress_beyond_loopback_excluded
+== true` (no `SAFETY_CHECKPOINT` fallback the way an ordinary
+`HUMAN_ATTESTED` record's ownership resolution has); entry through
+`HUMAN_DECISION_CHANNEL`; `scope_verdict == ALLOW` and
+`rule_permission_status == PERMITTED` for that exact candidate; an
+independently-tracked, unexhausted cadence budget with `cadence_decision
+== CONTINUE`; an `APPROVED`, engagement-wide `AUTOMATION_PERMISSION`
+(`applies_to == job_id`); and a distinct, `APPROVED`, candidate-specific
+`AUTOMATION_PERMISSION` and `SAFETY_CHECKPOINT` (both `applies_to ==
+candidate_id`). Missing, malformed, mismatched, stale, or misapplied input
+on any one of these fails closed — this is a real, validated, auditable,
+hash-bound ownership input with narrower authority than `HUMAN_ATTESTED`,
+never an `if purpose == "..."` shortcut around condition 4.
 
 `http_method` here is copied verbatim from the `planned_tests` entry (see
 `JobState` above) that this `WorkerInput` was generated from — Master

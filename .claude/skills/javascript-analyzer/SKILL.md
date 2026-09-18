@@ -659,8 +659,10 @@ vulnerability class exists or should be invented merely to route this
 worker).
 
 **Placement:** not a numbered phase of its own, exactly like Endpoint
-Discovery and GraphQL Discovery. Runs after Phase 5 (Technology
-Profiling), once Technology Profiler has identified which ALLOW-scoped
+Discovery and GraphQL Discovery. Runs after Phase 4 (Technology
+Profiling — moved ahead of Attack-Surface Planning, Master Orchestrator
+audit, Skills 14–16 integration fix), once Technology Profiler has
+identified which ALLOW-scoped
 assets have client-side JavaScript/static artifacts worth analyzing, and
 before GraphQL Discovery's own OBSERVE step — GraphQL Discovery's OBSERVE
 already consumes "already-acquired JavaScript/HTML/traffic" for

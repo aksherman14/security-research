@@ -89,7 +89,7 @@ depends on which mode `http_method` selects.
 ### OBSERVE eligibility (`http_method == ""`)
 
 OBSERVE sends no request, so it is gated the same lighter way Technology
-Profiler's passive recon is (Phase 5) — not the full Phase 8 formula, which
+Profiler's passive recon is (Phase 4) — not the full Phase 8 formula, which
 exists specifically to gate *active testing*:
 
 ```
@@ -300,6 +300,24 @@ one-request rule below.** It changes only what already-held evidence a
 REQUEST candidate is planned from, and what that candidate is understood to
 be testing for.
 
+**Now has code-level regression coverage (Master Orchestrator audit,
+integration fix).** `resolve_canonical_host` and its wiring into
+`run_observe` (`tests/test_endpoint_discovery.py`) are a pure, executable
+encoding of the logic above — not an LLM invocation. It proves: a
+program-declared or DNS/RDAP/WHOIS-observed canonical host is preferred and
+used verbatim (program-declared wins when both are present); an unresolved
+canonical host is surfaced as an explicit `warnings` entry naming the asset
+and requiring the canonicalization-hypothesis framing, never silently
+guessed; a prior REQUEST's own recorded 3xx `Location` resolves canonical
+host on a later OBSERVE pass for the *same* asset only — never inferred
+across a different asset's redirect; and the redirect-resolved host is
+never silently added to OBSERVE's own in-scope host set (a same-asset HTML
+reference to it still becomes an `ExcludedReference`, exactly as
+"Redirects" below already requires). This closes the "prose-only, no
+mechanical test coverage" gap the Master Orchestrator audit identified —
+the underlying behavior was already correctly documented; it is now also
+independently, deterministically verified.
+
 ## REQUEST procedure
 
 Send exactly the one request `target`/`http_method` names, once, and stop.
@@ -360,7 +378,9 @@ blocked it) — redacted per the secret-redaction rules below.
 
 Documented in `master-orchestrator/SKILL.md`; summarized here for this
 worker's own context: OBSERVE runs after Scope Enforcement (Phase 3) and
-before Attack-Surface Planning (Phase 4) when discovery evidence is already
+before Attack-Surface Planning (Phase 5 — Technology Profiling and Skills
+12–16 now run in between, Master Orchestrator audit, Skills 14–16
+integration fix) when discovery evidence is already
 available. Its `EndpointRecord`/`ExcludedReference` output may be handed to
 Attack-Surface Planner as **additional signal**, but Attack-Surface Planner
 still independently identifies and rule-tags every candidate exactly as it

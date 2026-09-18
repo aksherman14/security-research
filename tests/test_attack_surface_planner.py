@@ -132,6 +132,41 @@ def phase7_accept_candidate(candidate: dict) -> str:
     return "REFUSED_NO_LEGITIMATE_ORIGIN"  # unrecognized rule_permission_status -- fail closed
 
 
+# ---------------------------------------------------------------------------
+# Phase 8 pre-dispatch provenance re-verification (Master Orchestrator audit,
+# Fix 2). Fix 5 verified candidate_provenance_hash exactly once, at Phase 7
+# promotion. Nothing re-verified it at the actual moment of Phase 8 dispatch
+# construction -- an arbitrary amount of job_state.json editing (by Master,
+# accidentally or otherwise) could happen in between, and Phase 8's own text
+# only re-verified scope_status/rule_permission_status, never the hash. This
+# closes that specific window: the same verify_candidate_provenance check
+# (already covering every field but candidate_provenance_hash/
+# execution_status -- target, http_method, vulnerability_class, scope_status,
+# rule_permission_status, rationale, evidence_references, all included by
+# construction, no new per-field logic needed) is mechanically re-run
+# immediately before dispatch, with its own fail-closed verdict.
+# ---------------------------------------------------------------------------
+
+def phase8_predispatch_verify_candidate(candidate: dict) -> tuple[bool, str]:
+    """The one mechanical check immediately before Phase 8 dispatch
+    construction (master-orchestrator/SKILL.md's Phase 8 pre-dispatch gate).
+    Returns (True, "") only when the candidate's provenance still recomputes
+    cleanly AND it is still execution_status == PLANNED. On ANY mismatch --
+    whether the candidate was tampered after Phase 7, its hash is missing/
+    malformed, or a hash was copied from a different candidate entirely --
+    this fails closed: (False, reason). The caller (Master) must NOT dispatch
+    and must NOT auto-re-mint a replacement hash for this candidate itself
+    (Master cannot legitimately call mint_candidate_provenance -- only
+    attack-surface-planner may); the only valid response is returning the
+    candidate to Phase 7 (or further back, to Phase 5 re-planning) for a
+    fresh, genuine mint."""
+    if not verify_candidate_provenance(candidate):
+        return False, "PROVENANCE_MISMATCH_RETURN_TO_PLANNING"
+    if candidate.get("execution_status") != "PLANNED":
+        return False, "NOT_PLANNED"
+    return True, ""
+
+
 def identify_oauth_candidates(evidence: dict) -> list[dict]:
     """Reference encoding of attack-surface-planner/SKILL.md's Skill #11
     "Evidence required per Skill #11 class" rules. `evidence` is a flat
@@ -577,6 +612,78 @@ def run() -> int:
                                             rule_permission_status=rule))
         check(f"P14. genuinely minted candidate (scope={scope}, rule={rule}) -> {expected}",
               phase7_accept_candidate(c) == expected)
+
+    # -- Q. Phase 8 pre-dispatch provenance re-verification (Fix 2) --
+    print("\n-- Q. Phase 8 re-verifies candidate provenance immediately before dispatch --")
+
+    planned = mint_candidate_provenance(dict(base_candidate, execution_status="PLANNED"))
+    check("Q1. a genuinely minted, unchanged, PLANNED candidate passes the "
+          "Phase 8 pre-dispatch check",
+          phase8_predispatch_verify_candidate(planned) == (True, ""))
+
+    q_target_changed = dict(planned, asset="attacker-controlled.example.test")
+    check("Q2. target/asset changed after Phase 7 -- fails closed, dispatch refused",
+          phase8_predispatch_verify_candidate(q_target_changed) ==
+          (False, "PROVENANCE_MISMATCH_RETURN_TO_PLANNING"))
+
+    q_component_changed = dict(planned, component="/api/v1/admin/users/{userId}")
+    check("Q3. component/path changed after Phase 7 -- fails closed",
+          phase8_predispatch_verify_candidate(q_component_changed)[0] is False)
+
+    q_method_changed = dict(planned, http_method="DELETE")
+    check("Q4. http_method widened (GET -> DELETE) after Phase 7 -- fails closed, "
+          "dispatch refused (the exact scenario of a read-only check being "
+          "silently escalated to a state-changing one after approval)",
+          phase8_predispatch_verify_candidate(q_method_changed)[0] is False)
+
+    q_vuln_class_changed = dict(planned, vulnerability_class="MASS_ASSIGNMENT")
+    check("Q5. vulnerability_class changed after Phase 7 -- fails closed",
+          phase8_predispatch_verify_candidate(q_vuln_class_changed)[0] is False)
+
+    q_scope_changed = dict(planned, scope_status="DENY")
+    check("Q6. scope_status changed after Phase 7 -- fails closed even though "
+          "verify_candidate_provenance (not phase7_accept_candidate) is the "
+          "function actually re-run here",
+          phase8_predispatch_verify_candidate(q_scope_changed)[0] is False)
+
+    q_rule_changed = dict(planned, rule_permission_status="PROHIBITED")
+    check("Q7. rule_permission_status changed after Phase 7 -- fails closed",
+          phase8_predispatch_verify_candidate(q_rule_changed)[0] is False)
+
+    q_missing = dict(planned)
+    del q_missing["candidate_provenance_hash"]
+    check("Q8. provenance hash missing entirely at dispatch time -- fails closed",
+          phase8_predispatch_verify_candidate(q_missing) ==
+          (False, "PROVENANCE_MISMATCH_RETURN_TO_PLANNING"))
+
+    for malformed_hash in [None, 12345, [], {}, ""]:
+        q_malformed = dict(planned, candidate_provenance_hash=malformed_hash)
+        check(f"Q9. malformed provenance hash ({malformed_hash!r}) fails closed, "
+              f"never coerced or truthiness-checked",
+              phase8_predispatch_verify_candidate(q_malformed)[0] is False)
+
+    other_candidate = mint_candidate_provenance(dict(
+        base_candidate, test_id="planner-derived-2", asset="other-asset.example.test",
+        component="/api/v1/other", execution_status="PLANNED",
+    ))
+    q_copied_hash = dict(planned, candidate_provenance_hash=other_candidate["candidate_provenance_hash"])
+    check("Q10. a real, validly-minted hash copied from a DIFFERENT candidate "
+          "does not validate this one -- fails closed (copying a whole valid "
+          "object, not just its hash field, would instead just BE the other "
+          "candidate, which is a different, non-attack, scenario)",
+          phase8_predispatch_verify_candidate(q_copied_hash)[0] is False)
+
+    q_still_candidate = mint_candidate_provenance(base_candidate)  # never promoted past Phase 7
+    check("Q11. a genuinely minted but still-CANDIDATE (never PLANNED) entry "
+          "is refused at Phase 8 dispatch -- provenance alone is not enough, "
+          "it must also have actually cleared Phase 7",
+          phase8_predispatch_verify_candidate(q_still_candidate) == (False, "NOT_PLANNED"))
+
+    q_rationale_tampered = dict(planned, rationale="unrelated rationale never reviewed")
+    check("Q12. rationale/evidence_references text tampered after Phase 7 also "
+          "fails closed -- the new Skills 14-16 provenance fields are covered "
+          "by the same hash, not a carve-out",
+          phase8_predispatch_verify_candidate(q_rationale_tampered)[0] is False)
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

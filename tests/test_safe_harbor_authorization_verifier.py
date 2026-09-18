@@ -25,14 +25,28 @@ sys.path.insert(0, os.path.dirname(__file__))
 from test_worker_eligibility import validate_worker_result  # noqa: E402
 from test_environment_builder import DEFAULT_ADAPTER_REGISTRY  # noqa: E402
 from test_opr_record_core import validate_record, canonical_hash, _utcnow  # noqa: E402
+from test_tier3_bootstrap_authorization import (  # noqa: E402
+    validate_bootstrap_authorization, BOOTSTRAP_OWNERSHIP_METHOD, BOOTSTRAP_ACTION_CLASS,
+)
 
-# The two, and only two, discriminated ownership methods condition 4 ever
-# recognizes -- see "Ownership input boundary" below and
+# The two ordinary, discriminated ownership methods condition 4 recognizes
+# for a general candidate -- see "Ownership input boundary" below and
 # .claude/skills/safe-harbor-authorization-verifier/SKILL.md's condition 4
 # section. A bare `researcher_controlled: true` with neither of these set on
 # `ownership_method` can never establish ownership by itself (OPR Slice 1
-# final blocker #1, "Safe Harbor raw boolean bypass", closed).
+# final blocker #1, "Safe Harbor raw boolean bypass", closed). Ordinary
+# semantics for these two are completely unchanged by the bootstrap
+# discriminator below.
 OWNERSHIP_METHODS = {"MECHANICALLY_VERIFIED", "HUMAN_ATTESTED"}
+
+# A THIRD, narrower discriminator -- see test_tier3_bootstrap_authorization.py.
+# Deliberately NOT folded into OWNERSHIP_METHODS above: it is never
+# interchangeable with HUMAN_ATTESTED, and `_resolve_object_ownership` below
+# resolves it `True` only for the exact bootstrap candidate/action/endpoint
+# it was minted for -- never for an ordinary vulnerability-test object, by
+# construction of validate_bootstrap_authorization's exact-match checks,
+# never by a "skip ownership for this purpose" shortcut.
+BOOTSTRAP_ONLY_OWNERSHIP_METHOD = BOOTSTRAP_OWNERSHIP_METHOD
 
 CANONICAL_WORKER_RESULT_KEYS = {
     "test_id", "status", "block_reason", "requests_made", "observations",
@@ -97,7 +111,7 @@ def worker_preflight(worker_input: dict):
 
 def _resolve_object_ownership(obj: dict, *, job_id: str, test_id: str,
                                checkpoint_satisfied: bool, opr_records: dict,
-                               registry, now):
+                               bootstrap_authorizations: dict, registry, now):
     """True/False/None for exactly one `controlled_objects` entry --
     condition 4's discriminated ownership input boundary (OPR Slice 1 final
     blocker #1, "Safe Harbor raw boolean bypass", closed).
@@ -168,10 +182,44 @@ def _resolve_object_ownership(obj: dict, *, job_id: str, test_id: str,
             return None
         return True
 
+    if ownership_method == BOOTSTRAP_ONLY_OWNERSHIP_METHOD:
+        # Narrower than HUMAN_ATTESTED (see test_tier3_bootstrap_authorization.py):
+        # only ever resolves True for the exact candidate/action/endpoint the
+        # bootstrap authorization was minted for -- `candidate_id`,
+        # `action_class`, and `approved_endpoint` all come from the object
+        # itself (the caller's own claim), then independently re-verified
+        # against the authorization's own bound fields by
+        # validate_bootstrap_authorization below. A caller cannot widen its
+        # own authority merely by asserting a different candidate_id/
+        # action_class/approved_endpoint on this object -- if any of those
+        # don't match what was actually minted, validation fails, not the
+        # object's self-report.
+        ref = obj.get("bootstrap_authorization_reference")
+        if not isinstance(ref, dict):
+            return None
+        authorization_id = ref.get("authorization_id")
+        declared_hash = ref.get("authorization_hash")
+        if not authorization_id or not declared_hash:
+            return None
+        authorization = (bootstrap_authorizations or {}).get(authorization_id)
+        if authorization is None:
+            return None
+        if authorization.get("authorization_hash") != declared_hash:
+            return None
+        ok, _code, _reason = validate_bootstrap_authorization(
+            authorization, job_id=job_id, test_id=test_id,
+            candidate_id=obj.get("candidate_id"), action_class=obj.get("action_class"),
+            approved_endpoint=obj.get("approved_endpoint"), now=now, registry=registry,
+        )
+        if not ok:
+            return None
+        return True
+
     return None  # no recognized discriminator -> unresolved, never True
 
 
-def _check_ownership(worker_input: dict, *, opr_records: dict, registry, now):
+def _check_ownership(worker_input: dict, *, opr_records: dict, bootstrap_authorizations: dict,
+                      registry, now):
     """True/False/None (established-controlled / established-NOT-controlled
     / unknown). No object requirement -> vacuously True (not applicable)."""
     objects = worker_input.get("environment", {}).get("controlled_objects", [])
@@ -183,7 +231,8 @@ def _check_ownership(worker_input: dict, *, opr_records: dict, registry, now):
     statuses = [
         _resolve_object_ownership(
             o, job_id=job_id, test_id=test_id, checkpoint_satisfied=checkpoint_satisfied,
-            opr_records=opr_records, registry=registry, now=now,
+            opr_records=opr_records, bootstrap_authorizations=bootstrap_authorizations,
+            registry=registry, now=now,
         )
         for o in objects
     ]
@@ -230,6 +279,7 @@ def _blocked(test_id, reason):
 
 def evaluate_authorization(worker_input: dict, supplementary: dict | None = None, *,
                             opr_records: dict | None = None,
+                            bootstrap_authorizations: dict | None = None,
                             registry=DEFAULT_ADAPTER_REGISTRY, now=None) -> dict:
     """Reference implementation of the SKILL.md's seven-condition,
     fail-closed authorization check. `supplementary` models the additive,
@@ -244,7 +294,16 @@ def evaluate_authorization(worker_input: dict, supplementary: dict | None = None
     separate wrapper a caller could skip to bypass HUMAN_ATTESTED
     validation (OPR Slice 1 final blocker #1, closed). Omitting them is
     always safe: an object with no `ownership_method: HUMAN_ATTESTED`
-    reference is entirely unaffected by these parameters."""
+    reference is entirely unaffected by these parameters.
+
+    `bootstrap_authorizations` is the same kind of additive, keyword-only
+    parameter for condition 4's narrower `TIER3_BOOTSTRAP_ATTESTED` path
+    (see test_tier3_bootstrap_authorization.py) -- omitting it is always
+    safe for exactly the same reason: an object with no `ownership_method:
+    TIER3_BOOTSTRAP_ATTESTED` reference is entirely unaffected. This is
+    still the ONE evaluator; there is no separate path that could resolve
+    ordinary condition 4 for a MECHANICALLY_VERIFIED/HUMAN_ATTESTED object
+    any differently than before this parameter existed."""
     reason = worker_preflight(worker_input)
     if reason is not None:
         return _blocked(worker_input["test_id"], reason)
@@ -296,7 +355,8 @@ def evaluate_authorization(worker_input: dict, supplementary: dict | None = None
 
     # 4. ownership
     ownership_status = _check_ownership(
-        worker_input, opr_records=opr_records or {}, registry=registry, now=now)
+        worker_input, opr_records=opr_records or {},
+        bootstrap_authorizations=bootstrap_authorizations or {}, registry=registry, now=now)
     conditions["ownership_satisfied"] = ownership_status
     if ownership_status is False:
         unmet.append("a required object/account is explicitly not researcher-controlled")
@@ -781,6 +841,115 @@ def run() -> int:
           "technique still independently yields NOT_AUTHORIZED",
           r_valid_but_prohibited["observations"][0]["conditions_checked"]["ownership_satisfied"] is True
           and r_valid_but_prohibited["observations"][0]["authorization_verdict"] == "NOT_AUTHORIZED")
+
+    # === L. TIER3_BOOTSTRAP_ATTESTED -- the narrower, third ownership
+    # discriminator (test_tier3_bootstrap_authorization.py), exercised
+    # through the real evaluate_authorization entry point, not in isolation.
+    from test_tier3_bootstrap_authorization import mint_tier3_bootstrap_authorization
+    from test_human_control_foundation import (
+        HUMAN_DECISION_CHANNEL as _HDC, create_decision_request as _cdr,
+        transition_decision as _td,
+    )
+
+    _BOOT_JOB, _BOOT_TEST, _BOOT_CANDIDATE = "job-3a-boot", "test-3a-boot", "candidate-3a-boot"
+    _BOOT_HOST, _BOOT_ORIGIN = "boot123.ngrok.io", "127.0.0.1"
+    _BOOT_ENDPOINT = f"https://{_BOOT_HOST}/nonce-check"
+
+    def _boot_approved(decision_type, applies_to):
+        return _td(_cdr(decision_type, applies_to), channel=_HDC, new_status="APPROVED",
+                   decided_by="user", decided_at="t1")
+
+    boot_auth = mint_tier3_bootstrap_authorization(
+        channel=_HDC, job_id=_BOOT_JOB, test_id=_BOOT_TEST, candidate_id=_BOOT_CANDIDATE,
+        action_class=BOOTSTRAP_ACTION_CLASS, endpoint_host=_BOOT_HOST, endpoint_port=443,
+        endpoint_scheme="https", origin_host=_BOOT_ORIGIN, origin_port=8080, origin_scheme="http",
+        approved_endpoint=_BOOT_ENDPOINT, purpose="p", control_basis="c", human_attester="a",
+        egress_beyond_loopback_excluded=True, scope_verdict="ALLOW", rule_permission_status="PERMITTED",
+        cadence_decision="CONTINUE", cadence_budget_remaining=1,
+        engagement_automation_permission=_boot_approved("AUTOMATION_PERMISSION", _BOOT_JOB),
+        candidate_automation_permission=_boot_approved("AUTOMATION_PERMISSION", _BOOT_CANDIDATE),
+        candidate_safety_checkpoint=_boot_approved("SAFETY_CHECKPOINT", _BOOT_CANDIDATE),
+    )
+
+    def _boot_wi(**env_obj_overrides):
+        obj = {
+            "id": "corroboration-bootstrap-target", "ownership_method": BOOTSTRAP_ONLY_OWNERSHIP_METHOD,
+            "candidate_id": _BOOT_CANDIDATE, "action_class": BOOTSTRAP_ACTION_CLASS,
+            "approved_endpoint": _BOOT_ENDPOINT,
+            "bootstrap_authorization_reference": {
+                "authorization_id": boot_auth["authorization_id"],
+                "authorization_hash": boot_auth["authorization_hash"],
+            },
+        }
+        obj.update(env_obj_overrides)
+        return _base_worker_input(
+            job_id=_BOOT_JOB, test_id=_BOOT_TEST,
+            environment={"controlled_objects": [obj]},
+        )
+
+    r_boot_ok = evaluate_authorization(
+        _boot_wi(), bootstrap_authorizations={boot_auth["authorization_id"]: boot_auth})
+    check("L1. TIER3_BOOTSTRAP_ATTESTED resolves ownership for its own exact "
+          "candidate/action/endpoint through the real evaluate_authorization entry point",
+          r_boot_ok["observations"][0]["conditions_checked"]["ownership_satisfied"] is True
+          and r_boot_ok["observations"][0]["authorization_verdict"] == "AUTHORIZED")
+
+    r_boot_missing_dict = evaluate_authorization(_boot_wi())  # bootstrap_authorizations omitted
+    check("L2. omitting bootstrap_authorizations leaves a TIER3_BOOTSTRAP_ATTESTED object "
+          "unresolved, never AUTHORIZED by default",
+          r_boot_missing_dict["observations"][0]["conditions_checked"]["ownership_satisfied"] is None)
+
+    # Attempted reuse for TEST A (a different candidate_id) -- proves the
+    # bootstrap authorization cannot satisfy ordinary condition 4 for any
+    # other action, structurally (exact-match check), not by convention.
+    r_boot_wrong_candidate = evaluate_authorization(
+        _boot_wi(candidate_id="testA-rerun"),
+        bootstrap_authorizations={boot_auth["authorization_id"]: boot_auth})
+    check("L3. bootstrap authorization CANNOT authorize a different candidate "
+          "(simulated reuse attempt for TEST A) -- ownership stays unresolved",
+          r_boot_wrong_candidate["observations"][0]["conditions_checked"]["ownership_satisfied"] is None
+          and r_boot_wrong_candidate["observations"][0]["authorization_verdict"] != "AUTHORIZED")
+
+    # Attempted use for an ordinary vulnerability-test dispatch: same
+    # authorization, but the object claims a different action_class.
+    r_boot_wrong_action = evaluate_authorization(
+        _boot_wi(action_class="ORDINARY_VULN_TEST"),
+        bootstrap_authorizations={boot_auth["authorization_id"]: boot_auth})
+    check("L4. bootstrap authorization CANNOT authorize an ordinary vulnerability-test "
+          "action_class -- ownership stays unresolved, never AUTHORIZED",
+          r_boot_wrong_action["observations"][0]["conditions_checked"]["ownership_satisfied"] is None
+          and r_boot_wrong_action["observations"][0]["authorization_verdict"] != "AUTHORIZED")
+
+    # Attempted use against a different endpoint.
+    r_boot_wrong_endpoint = evaluate_authorization(
+        _boot_wi(approved_endpoint="https://attacker.example.test/"),
+        bootstrap_authorizations={boot_auth["authorization_id"]: boot_auth})
+    check("L5. bootstrap authorization CANNOT authorize a different endpoint",
+          r_boot_wrong_endpoint["observations"][0]["conditions_checked"]["ownership_satisfied"] is None)
+
+    # A bootstrap authorization is never accepted where a HUMAN_ATTESTED
+    # reference is expected -- distinct discriminator, distinct reference
+    # field, no cross-acceptance.
+    wi_wrong_discriminator = _base_worker_input(
+        job_id=_BOOT_JOB, test_id=_BOOT_TEST,
+        environment={"controlled_objects": [{
+            "id": "x", "ownership_method": "HUMAN_ATTESTED",
+            "ownership_provenance_reference": {
+                "record_id": boot_auth["authorization_id"], "record_hash": boot_auth["authorization_hash"],
+            },
+        }]},
+    )
+    r_wrong_discriminator = evaluate_authorization(
+        wi_wrong_discriminator, opr_records={}, bootstrap_authorizations={boot_auth["authorization_id"]: boot_auth})
+    check("L6. a bootstrap authorization is never accepted via the HUMAN_ATTESTED "
+          "reference path -- distinct discriminator, no cross-acceptance",
+          r_wrong_discriminator["observations"][0]["conditions_checked"]["ownership_satisfied"] is None)
+
+    # Regression: ordinary MECHANICALLY_VERIFIED/HUMAN_ATTESTED semantics
+    # completely unaffected by the new discriminator's presence.
+    r_regression_mech = evaluate_authorization(_base_worker_input())
+    check("L7. ordinary MECHANICALLY_VERIFIED semantics unchanged by the new discriminator",
+          r_regression_mech["observations"][0]["authorization_verdict"] == "AUTHORIZED")
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

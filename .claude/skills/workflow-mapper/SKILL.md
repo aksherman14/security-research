@@ -744,7 +744,7 @@ No import of `socket`, `requests`, `subprocess`, `httpx`, `aiohttp`,
 anywhere in this module accepts a generic callable/transport/executor
 parameter. `requests_made == []` on every success/block/error path.
 
-## Master Orchestrator integration (placement proposal only — not wired this turn)
+## Master Orchestrator integration
 
 Invoked directly by name, exactly like `endpoint-discovery`,
 `graphql-discovery`, `javascript-analyzer`, `parameter-mapper`, and
@@ -754,21 +754,24 @@ invented merely to route this worker; an additive routing-consistency
 guard (`tests/test_routing_consistency.py`) proves this and must never be
 weakened.
 
-**Proposed placement:** after Endpoint Discovery, Technology Profiler,
+**Placement (wired — `master-orchestrator/SKILL.md`'s "Workflow Mapper
+(OBSERVE)" section):** after Endpoint Discovery, Technology Profiler,
 GraphQL Discovery's own OBSERVE step, JavaScript Analyzer, Parameter
-Mapper, and Role & Permission Mapper — before Phase 6 (Environment Setup)
-and well before Phase 8 (Testing). Reflecting this inside
-`master-orchestrator/SKILL.md`'s own phase-ordering prose is a follow-up
-step, not done this turn (Master is not edited).
+Mapper, and Role & Permission Mapper — before Phase 5 (Attack-Surface
+Planning) and well before Phase 8 (Testing).
 
-**Discovery output never grants permission.** For every observation this
-worker surfaces, the only path to an actual active test remains: raw
-observation → a dedicated downstream worker's own independently gated
-ingestion (none currently exists for generic workflow abuse) → Attack-
-Surface Planner candidate → Scope Guard → Program Rules → Master gate →
-`PLANNED` → a Phase 8 worker. There is no path from "Workflow Mapper
-observed this" directly to "execute a transition" or "this is a
-vulnerability."
+**Discovery output never grants permission — and never spawns a candidate
+by itself (Master Orchestrator audit, Skills 14–16 integration fix): no
+dedicated worker for generic workflow-abuse testing exists, so this
+evidence may only enrich the `rationale` of an already-otherwise-justified
+`BFLA` candidate** (`attack-surface-planner/SKILL.md`'s "Skills 14–16
+evidence → planning hypotheses"), **never create one on its own.** For
+every observation this worker surfaces, the only path to an actual active
+test remains: raw observation → that bounded rationale-enrichment rule → an
+already-justified `BFLA` `CANDIDATE` → Scope Guard → Program Rules →
+Master gate → `PLANNED` → a Phase 8 worker. There is no path from
+"Workflow Mapper observed this" directly to "execute a transition" or
+"this is a vulnerability."
 
 ## Return to the orchestrator
 

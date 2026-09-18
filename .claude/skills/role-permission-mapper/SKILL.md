@@ -613,7 +613,7 @@ No import of `socket`, `requests`, `subprocess`, `httpx`, `aiohttp`,
 anywhere in this module accepts a generic callable/transport/executor
 parameter. `requests_made == []` on every success/block/error path.
 
-## Master Orchestrator integration (placement proposal only — not wired this turn)
+## Master Orchestrator integration
 
 Invoked directly by name, exactly like `endpoint-discovery`,
 `graphql-discovery`, `javascript-analyzer`, and `parameter-mapper` — never
@@ -623,19 +623,22 @@ to route this worker; an additive routing-consistency guard
 (`tests/test_routing_consistency.py`) proves this and must never be
 weakened.
 
-**Proposed placement:** after Endpoint Discovery, JavaScript Analyzer,
-GraphQL Discovery's own OBSERVE step, and Parameter Mapper — before Phase 6
-(Environment Setup) and well before Phase 8 (Testing) — the same placement
-rationale `parameter-mapper/SKILL.md` already documents for itself.
-Reflecting this inside `master-orchestrator/SKILL.md`'s own phase-ordering
-prose is a follow-up step, not done this turn.
+**Placement (wired — `master-orchestrator/SKILL.md`'s "Role & Permission
+Mapper (OBSERVE)" section):** after Endpoint Discovery, JavaScript Analyzer,
+GraphQL Discovery's own OBSERVE step, and Parameter Mapper — before Phase 5
+(Attack-Surface Planning) and well before Phase 8 (Testing).
 
-**Discovery output never grants permission.** For every observation this
-worker surfaces, the only path to an actual active test remains: raw
-observation → a dedicated downstream worker's own independently gated
-ingestion → Attack-Surface Planner candidate → Scope Guard → Program Rules
-→ Master gate → `PLANNED` → a Phase 8 worker. There is no path from "Role &
-Permission Mapper observed this" directly to "execute a test" or "this is a
+**Discovery output never grants permission — but it now reaches Planning
+(Master Orchestrator audit, Skills 14–16 integration fix), narrowly: only
+to establish that `VERTICAL_AUTHORIZATION`/`ROLE_BOUNDARY_AUTHORIZATION`/
+`CROSS_TENANT_AUTHORIZATION`/`CROSS_ACCOUNT_AUTHORIZATION` are genuinely
+applicable to this asset, never to claim effective privilege
+(`attack-surface-planner/SKILL.md`'s "Skills 14–16 evidence → planning
+hypotheses").** For every observation this worker surfaces, the only path
+to an actual active test remains: raw observation → that bounded planner
+rule → a `CANDIDATE` → Scope Guard → Program Rules → Master gate →
+`PLANNED` → a Phase 8 worker. There is no path from "Role & Permission
+Mapper observed this" directly to "execute a test" or "this is a
 vulnerability."
 
 ## Return to the orchestrator

@@ -693,7 +693,7 @@ function anywhere in this module accepts a generic callable/transport/
 executor parameter. `requests_made == []` on every success/block/error
 path — proven directly, not merely asserted.
 
-## Master Orchestrator integration (placement proposal only — not wired this turn)
+## Master Orchestrator integration
 
 Invoked directly by name, exactly like `endpoint-discovery`,
 `graphql-discovery`, and `javascript-analyzer` — never through the
@@ -702,24 +702,23 @@ discovery/inventory worker never needs, and must never be given, a row
 there; no `PARAMETER_*` vulnerability class exists or should be invented
 merely to route this worker).
 
-**Proposed placement:** not a numbered phase, runs after Endpoint
+**Placement (wired — `master-orchestrator/SKILL.md`'s "Parameter Mapper
+(OBSERVE)" section):** not a numbered phase, runs after Endpoint
 Discovery, after JavaScript Analyzer, and after GraphQL Discovery's own
 OBSERVE step (it wants all three as evidence — `endpoint_reference`,
 Skill 13's `RECONSTRUCTED_EXPRESSION` routes, and Skill 12's operation
-argument/variable evidence), before Phase 6 (Environment Setup) and well
-before Phase 8 (Testing). *(Reflecting this placement inside
-`master-orchestrator/SKILL.md`'s own phase-ordering prose is a follow-up
-documentation step, not done in this turn, to avoid touching that file's
-own currently-pending unrelated edits — the same deferral
-`javascript-analyzer/SKILL.md` already documents for itself.)*
+argument/variable evidence), before Phase 5 (Attack-Surface Planning) and
+well before Phase 8 (Testing).
 
-**Discovery output never grants permission.** For every observation this
-worker surfaces, the only path to an actual active test remains: raw
-observation → a dedicated downstream worker's own independently gated
-ingestion → Attack-Surface Planner candidate → Scope Guard → Program Rules
-→ Master gate → `PLANNED` → a Phase 8 worker. There is no path from
-"Parameter Mapper observed this" directly to "execute a test" or "this is
-a vulnerability."
+**Discovery output never grants permission — but it now reaches Planning
+(Master Orchestrator audit, Skills 14–16 integration fix).** For every
+observation this worker surfaces, the only path to an actual active test
+remains: raw observation → Attack-Surface Planner's own bounded,
+documented hypothesis rule (`attack-surface-planner/SKILL.md`'s "Skills
+14–16 evidence → planning hypotheses") → a `CANDIDATE` → Scope Guard →
+Program Rules → Master gate → `PLANNED` → a Phase 8 worker. There is no
+path from "Parameter Mapper observed this" directly to "execute a test" or
+"this is a vulnerability."
 
 ## Return to the orchestrator
 

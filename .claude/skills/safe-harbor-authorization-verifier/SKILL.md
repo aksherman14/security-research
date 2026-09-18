@@ -331,6 +331,30 @@ own input boundary, before condition 4 resolves:
   yourself, every time, against the record itself. See
   `jobs/job-20260914T140000Z-livehttpstransport-testA-rerun/summary.md` for
   the engagement that originally surfaced this gap.
+- **`"TIER3_BOOTSTRAP_ATTESTED"`** — a THIRD, narrower discriminator that
+  exists to close one specific, previously-unreachable gap: minting a Tier
+  3 `HUMAN_ATTESTED` record requires an already-verified nonce-echo
+  corroboration entry, which can only be produced by dispatching
+  `CorroborationExecutor` — and that dispatch is itself gated exactly like
+  any other live request, including this condition. See
+  `references/contracts.md`'s "A third, narrower discriminator" and
+  `tests/test_tier3_bootstrap_authorization.py` for the full mint/validate
+  contract. Requires an `ownership_provenance_reference`-equivalent
+  `bootstrap_authorization_reference` carrying both `authorization_id` and
+  `authorization_hash`; you look the referenced `Tier3BootstrapAuthorization`
+  up and independently validate it yourself (hash integrity, expiry,
+  supersession, exact job/test/candidate/action-class/endpoint binding,
+  adapter precedence) via `validate_bootstrap_authorization` — never a
+  precomputed boolean, same discipline as the `HUMAN_ATTESTED` path above.
+  **This resolves ownership `true` only for the exact candidate/action/
+  endpoint the authorization was minted for — never for any other
+  candidate, including an ordinary vulnerability-test dispatch or a
+  different `PLANNED` test's own object.** It is never an
+  `OwnershipProvenanceRecord` and is never accepted anywhere as
+  `HUMAN_ATTESTED` evidence — a categorically distinct object, distinct
+  reference field, distinct validation function, so there is no code path
+  by which a bootstrap authorization could satisfy this section's ordinary
+  `HUMAN_ATTESTED` branch or vice versa.
 - **No `ownership_method` set at all** (or any other value) — ownership is
   *unresolved*, never `true`, regardless of what `researcher_controlled`
   says on that object.
@@ -359,8 +383,10 @@ overridden by one.
 This changes nothing about this worker's own vocabulary, preflight, or
 output shape — no new `WorkerResult` field, no new `conditions_checked`
 key, no new verdict value. `ownership_satisfied` is still exactly
-`true`/`false`/`null`; there are simply two explicit, discriminated ways to
-arrive at `true` now, and no undiscriminated way to arrive at it at all.
+`true`/`false`/`null`; there are now three explicit, discriminated ways to
+arrive at `true` — `MECHANICALLY_VERIFIED`, `HUMAN_ATTESTED`, and the
+narrower, single-candidate `TIER3_BOOTSTRAP_ATTESTED` above — and no
+undiscriminated way to arrive at it at all.
 
 ### Tier 3 corroboration executor (stage b) — now wired
 
@@ -380,8 +406,19 @@ actually corroborates (never trusting the evidence's own self-reported
 executor yourself, never trust its evidence directly, and never treat its
 having run as proof of anything beyond what a resulting, independently
 validated `HUMAN_ATTESTED` record already gives you under "Ownership input
-boundary" above — this is glue between OPR and the existing gates, not a
-new path into condition 4.
+boundary" above.
+
+This IS now a path into condition 4 for exactly one thing: dispatching
+`CorroborationExecutor` in the first place needs condition 4 to resolve
+for the bootstrap request itself (see "Automation permission gate" and
+this worker's own preflight — the dispatch is gated like any other live
+request), and a Tier 3 record does not exist yet to satisfy it via the
+ordinary `HUMAN_ATTESTED` path. `TIER3_BOOTSTRAP_ATTESTED` above is that
+one, narrow, explicit, validated path — never a general relaxation of
+condition 4, never usable for anything but the single pinned bootstrap
+candidate it was minted for, and never a substitute for the ordinary
+`HUMAN_ATTESTED` path that still independently governs every other
+request against this asset once a real Tier 3 record exists.
 
 ## Output
 
