@@ -233,9 +233,13 @@ an `APPROVED` status for any of them on a human's behalf.
   "evidence_references": [],
   "applies_to": "",
   "decided_by": "",
-  "policy_snapshot_reference": ""
+  "policy_snapshot_reference": "",
+  "decided_via_channel": "",
+  "provenance_hash": ""
 }
 ```
+
+`decided_via_channel` and `provenance_hash` are additive fields (Master Orchestrator audit, Fix 1) — see "Structural provenance" below. Every other field's meaning is unchanged.
 
 `decision_type` — exactly one of:
 
@@ -295,6 +299,71 @@ Rules:
 4. `decided_by` must be explicit and auditable — see "Submission sign-off
    boundary" below for why `SUBMISSION_SIGNOFF` in particular cannot reuse a
    `FINDING_VALIDITY` approval's `decided_by`/decision event.
+5. **A `HumanDecisionRequirement` is never trusted on the strength of its
+   own claimed fields** — see "Structural provenance" immediately below.
+   Rule 1 above ("absence of a decision is never approval") has a sibling:
+   *presence of a decision, by itself, is never approval either* — a record
+   must also independently verify.
+
+## Structural provenance
+
+`job_state.json` is a plain file Master Orchestrator edits directly
+(`transition_decision`'s channel gate governs who is *permitted* to write
+`APPROVED`/`REJECTED` at call time — it says nothing about what a
+*downstream reader* does when it later encounters a record on disk). A
+hand-typed `{"status": "APPROVED", ...}` object that never went through
+`create_decision_request`/`transition_decision` at all is otherwise
+indistinguishable from a genuine one by shape alone. This happened three
+times in the Capital One engagement (`jobs/job-20260917T221125Z-capitalone-
+testb-anon-get/AUDIT.md`, Part 1) and was only caught because Safe Harbor
+found the record *semantically* suspicious (a circular `evidence_references`
+entry, a just-in-time edit) — a heuristic an LLM subagent happened to
+notice, not a mechanical rejection every consumer performs identically
+every time.
+
+`provenance_hash` closes this, extending the exact mint/validate hashing
+pattern `Tier3BootstrapAuthorization` already established
+(`tests/test_tier3_bootstrap_authorization.py`'s `canonical_hash`) to this
+narrower, lifecycle-mutable object:
+
+- `create_decision_request` and `transition_decision`
+  (`tests/test_human_control_foundation.py`) are the only two functions
+  that ever compute `provenance_hash` — a deterministic SHA-256 over the
+  record's own canonical JSON (sorted keys, compact separators),
+  **excluding only `provenance_hash` itself**. `decided_via_channel`
+  records the channel that produced the record's *current* status
+  (including a mechanical `SUPERSEDED`/`EXPIRED` transition, not only a
+  human one) and is itself part of what gets hashed.
+- **Every consumer of a `HumanDecisionRequirement` must call
+  `verify_decision_provenance` — recompute the hash from the record's own
+  current fields and compare — before trusting anything else about the
+  record.** An absent, non-string, or mismatched hash means verification
+  fails; the record is treated exactly as absent, never as "probably fine."
+  In this repository's reference layer, that is every one of:
+  `automation_permission_valid`, `project_safety_checkpoint`,
+  `promote_to_accepted_finding`, `authorize_submission`
+  (`tests/test_human_control_foundation.py`), and
+  `_require_approved_decision`
+  (`tests/test_tier3_bootstrap_authorization.py`, the Tier-3 bootstrap
+  path's own consumer). Safe Harbor and the rate-limit/cadence governor do
+  not read raw `HumanDecisionRequirement` objects at all today — Master
+  projects only already-verified booleans into their `WorkerInput`
+  (`human_checkpoint`, the automation-permission gate) — so there is
+  nothing to wire there directly; if a future worker ever reads one
+  directly, it inherits this same obligation, no exceptions.
+- This is additive to, never a replacement for, the existing
+  `HUMAN_DECISION_CHANNEL` gate in `transition_decision`: that gate still
+  controls who may *write* `APPROVED`/`REJECTED`; `provenance_hash`
+  controls whether anyone who later *reads* a record can trust that its
+  current fields actually came from that write.
+- **Limit, stated plainly:** this is an integrity check, not a secret-keyed
+  authentication check — there is no HMAC key, only a public, documented
+  hash algorithm. It deterministically rejects anything not produced by
+  literally calling `create_decision_request`/`transition_decision`
+  (accidental hand-typing, the failure mode actually observed), which is
+  the entire point; it does not stop an adversary with source-code access
+  who deliberately reimplements the same hash function by hand — but doing
+  that *is* calling the real function, not bypassing it.
 
 ## Automation permission and policy snapshots
 

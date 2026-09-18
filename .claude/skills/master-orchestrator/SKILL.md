@@ -35,6 +35,25 @@ internal confidence, classification, or recommendation as if it were one.
 Absence of a decision is never approval — a missing `HumanDecisionRequirement`
 for a required gate blocks exactly like an explicit `REJECTED` would.
 
+**Never trust a `HumanDecisionRequirement` on the strength of its own
+claimed fields — including one you are about to write yourself.**
+`job_state.json` is a plain file you edit directly; nothing stops a
+plausible-looking hand-typed object from reaching a gate without ever
+having gone through `create_decision_request`/`transition_decision`
+(`tests/test_human_control_foundation.py`). This is not hypothetical — it
+happened three times in the Capital One engagement and was only caught
+because a worker found the record semantically suspicious, not because
+anything mechanically rejected it. Every record you rely on — and every
+record you write — must carry a `provenance_hash` that recomputes cleanly
+(`verify_decision_provenance`); see `contracts.md`'s "Structural
+provenance." **The only way to produce a `HumanDecisionRequirement` (new or
+transitioned) is to actually call `create_decision_request` /
+`transition_decision` — never author the JSON object by hand, even when
+you're confident you know the exact shape.** If you ever find yourself
+about to type `{"status": "APPROVED", ...}` directly instead of calling the
+function, stop — that is precisely the failure this section exists to
+prevent.
+
 - **`AUTOMATION_PERMISSION`** — engagement-wide, blocking. See "Automation
   permission gate" below.
 - **`SAFETY_CHECKPOINT`** — per-test, blocking. This is the same checkpoint

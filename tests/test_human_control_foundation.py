@@ -51,7 +51,8 @@ from test_api_authorization_integration import (  # noqa: E402
 HUMAN_DECISION_KEYS = {
     "decision_id", "decision_type", "status", "requested_at", "decided_at",
     "decision", "rationale", "evidence_references", "applies_to",
-    "decided_by", "policy_snapshot_reference",
+    "decided_by", "policy_snapshot_reference", "decided_via_channel",
+    "provenance_hash",
 }
 HUMAN_DECISION_TYPES = {
     "AUTOMATION_PERMISSION", "SAFETY_CHECKPOINT", "FINDING_VALIDITY", "SUBMISSION_SIGNOFF",
@@ -69,13 +70,62 @@ BLOCKING_DECISION_TYPES = {"AUTOMATION_PERMISSION", "SAFETY_CHECKPOINT"}
 QUEUED_DECISION_TYPES = {"FINDING_VALIDITY", "SUBMISSION_SIGNOFF"}
 
 
+# ---------------------------------------------------------------------------
+# Structural provenance for HumanDecisionRequirement (Master Orchestrator
+# audit, Fix 1). Extends the exact same mint/validate hashing pattern
+# test_tier3_bootstrap_authorization.py already established for
+# Tier3BootstrapAuthorization (canonical_hash: SHA-256 over sort_keys/
+# compact-separator JSON, excluding only fields derived FROM the hash) to
+# this narrower, mutable-over-its-lifecycle object. The channel gate in
+# transition_decision below controls who is ALLOWED to write APPROVED/
+# REJECTED at call time; this hash controls whether a DOWNSTREAM READER can
+# trust that a record's current fields actually came from that call, at
+# read time -- closing the gap where a channel-gated function exists but
+# nothing forces anyone to go through it (exactly the gap the Capital One
+# job hit: a plausible-looking hand-typed object reaching a consumer with
+# no mechanical way to tell it apart from a real one).
+# ---------------------------------------------------------------------------
+
+_DECISION_HASH_EXCLUDED_FIELDS = {"provenance_hash"}
+
+
+def canonical_decision_hash(decision: dict) -> str:
+    """Deterministic SHA-256 over every HumanDecisionRequirement field
+    except provenance_hash itself (derived FROM this hash) -- same
+    algorithm as test_tier3_bootstrap_authorization.py's canonical_hash
+    (sort_keys, compact separators, sha256 hexdigest), not a new
+    convention invented locally."""
+    projection = {k: v for k, v in decision.items() if k not in _DECISION_HASH_EXCLUDED_FIELDS}
+    canonical_json = json.dumps(projection, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+def verify_decision_provenance(decision) -> bool:
+    """The one mechanical check every consumer of a HumanDecisionRequirement
+    (automation_permission_valid, project_safety_checkpoint,
+    promote_to_accepted_finding, authorize_submission below, and
+    test_tier3_bootstrap_authorization.py's _require_approved_decision) must
+    perform before trusting a record -- never accept one on the strength of
+    its own claimed fields. Recomputes the hash from the record's own
+    current fields and compares; an absent, non-string, or mismatched hash
+    fails verification. Deterministic: this either matches or it doesn't --
+    there is no "looks suspicious" heuristic involved, unlike Safe Harbor's
+    ad hoc semantic catches in the Capital One job."""
+    if not isinstance(decision, dict):
+        return False
+    recorded = decision.get("provenance_hash")
+    if not recorded or not isinstance(recorded, str):
+        return False
+    return canonical_decision_hash(decision) == recorded
+
+
 def create_decision_request(decision_type: str, applies_to: str, *,
                              evidence_references=None, policy_snapshot_reference="",
                              requested_at="") -> dict:
     """Any worker/subagent may call this -- it only ever produces REQUIRED."""
     if decision_type not in HUMAN_DECISION_TYPES:
         raise ValueError(f"unrecognized decision_type: {decision_type!r}")
-    return {
+    decision = {
         "decision_id": f"{decision_type.lower()}::{applies_to}::{requested_at or 'pending'}",
         "decision_type": decision_type,
         "status": "REQUIRED",
@@ -87,7 +137,10 @@ def create_decision_request(decision_type: str, applies_to: str, *,
         "applies_to": applies_to,
         "decided_by": "",
         "policy_snapshot_reference": policy_snapshot_reference,
+        "decided_via_channel": "",
     }
+    decision["provenance_hash"] = canonical_decision_hash(decision)
+    return decision
 
 
 def transition_decision(existing: dict, *, channel: str, new_status: str,
@@ -98,7 +151,12 @@ def transition_decision(existing: dict, *, channel: str, new_status: str,
     HUMAN_DECISION_CHANNEL -- this is the entire enforcement mechanism for
     "a worker/subagent may never itself transition REQUIRED to APPROVED"
     and "only the designated human-decision-input path may record
-    APPROVED" (contracts.md, human-control-policy.md)."""
+    APPROVED" (contracts.md, human-control-policy.md). Every transition --
+    including a non-human SUPERSEDED/EXPIRED one -- records the channel that
+    performed it and recomputes provenance_hash from the resulting fields,
+    so any record this function produces is independently verifiable by a
+    downstream reader via verify_decision_provenance, regardless of what
+    hash (if any) the input `existing` carried in."""
     if new_status not in HUMAN_DECISION_STATUSES:
         raise ValueError(f"unrecognized status: {new_status!r}")
     if new_status in ("APPROVED", "REJECTED"):
@@ -113,10 +171,12 @@ def transition_decision(existing: dict, *, channel: str, new_status: str,
     updated = dict(existing)
     updated["status"] = new_status
     updated["decided_at"] = decided_at
+    updated["decided_via_channel"] = channel
     if new_status in ("APPROVED", "REJECTED"):
         updated["decided_by"] = decided_by
         updated["decision"] = decision_value
         updated["rationale"] = rationale
+    updated["provenance_hash"] = canonical_decision_hash(updated)
     return updated
 
 
@@ -139,12 +199,22 @@ def approve_automation_permission(existing: dict, *, channel: str, decided_by: s
         decision_value="APPROVED", rationale=rationale, decided_at=decided_at,
     )
     updated["policy_snapshot_reference"] = policy_snapshot_reference or existing.get("policy_snapshot_reference", "")
+    # transition_decision already computed provenance_hash before this
+    # field was set above -- recompute so the hash covers the record's
+    # actual final fields, never a stale pre-mutation snapshot.
+    updated["provenance_hash"] = canonical_decision_hash(updated)
     return updated
 
 
 def automation_permission_valid(decision, engagement_job_id: str, current_policy_snapshot: str) -> bool:
-    """contracts.md's "Automation permission and policy snapshots" formula."""
+    """contracts.md's "Automation permission and policy snapshots" formula.
+    Fix 1: a fifth conjunct, verify_decision_provenance, is checked ahead of
+    the rest -- a record whose provenance_hash doesn't recompute cleanly is
+    rejected regardless of how correct its other fields look, closing the
+    hand-typed-APPROVED-object bypass."""
     if not isinstance(decision, dict):
+        return False
+    if not verify_decision_provenance(decision):
         return False
     return (
         decision.get("decision_type") == "AUTOMATION_PERMISSION"
@@ -296,6 +366,12 @@ def evaluate_policy_drift(material_fp_before: str, material_fp_after: str,
 # ---------------------------------------------------------------------------
 
 def promote_to_accepted_finding(candidate: dict, finding_validity_decision: dict) -> dict:
+    if not isinstance(finding_validity_decision, dict) or not verify_decision_provenance(finding_validity_decision):
+        raise PermissionError(
+            "FINDING_VALIDITY decision failed provenance verification -- its provenance_hash "
+            "does not recompute from its own fields, so it cannot be trusted as a genuine "
+            "record produced by transition_decision"
+        )
     if finding_validity_decision.get("decision_type") != "FINDING_VALIDITY":
         raise ValueError("promote_to_accepted_finding requires a FINDING_VALIDITY decision")
     if finding_validity_decision.get("status") != "APPROVED":
@@ -333,6 +409,8 @@ def submission_signoff_applies_to(report: dict) -> str:
 def authorize_submission(report: dict, submission_decision: dict) -> bool:
     if submission_decision.get("decision_type") != "SUBMISSION_SIGNOFF":
         raise ValueError("authorize_submission requires a SUBMISSION_SIGNOFF decision")
+    if not verify_decision_provenance(submission_decision):
+        return False
     if submission_decision.get("status") != "APPROVED":
         return False
     if submission_decision.get("applies_to") != submission_signoff_applies_to(report):
@@ -356,6 +434,7 @@ def project_safety_checkpoint(safety_decision, test_id: str) -> dict:
     the checkpoint; a test that doesn't need one never calls it."""
     satisfied = (
         isinstance(safety_decision, dict)
+        and verify_decision_provenance(safety_decision)
         and safety_decision.get("decision_type") == "SAFETY_CHECKPOINT"
         and safety_decision.get("status") == "APPROVED"
         and safety_decision.get("applies_to") == test_id
@@ -936,6 +1015,84 @@ def run() -> int:
           and project_safety_checkpoint(safety_decision_required, safety_test_id)["satisfied"] is False)
     check("6g. frozen workers continue receiving exactly the documented two-boolean human_checkpoint shape",
           set(project_safety_checkpoint(safety_decision_approved, safety_test_id).keys()) == {"required", "satisfied"})
+
+    # -- 7. Structural provenance for HumanDecisionRequirement (Fix 1) --
+    # A hand-typed, plausible-looking APPROVED record must be mechanically
+    # rejected by every consumer, deterministically -- never "usually
+    # caught" by a consumer noticing something looks suspicious, the way
+    # Safe Harbor did in the Capital One job.
+
+    hand_typed_no_hash = {
+        "decision_id": "automation_permission::job-mock-hcf-1::forged",
+        "decision_type": "AUTOMATION_PERMISSION", "status": "APPROVED",
+        "requested_at": "t0", "decided_at": "t1", "decision": "APPROVED",
+        "rationale": "looks completely legitimate", "evidence_references": [],
+        "applies_to": engagement, "decided_by": "user", "decided_via_channel": HUMAN_DECISION_CHANNEL,
+        "policy_snapshot_reference": snapshot,
+        # no provenance_hash key at all -- exactly what hand-typing a
+        # plausible object without knowing the mechanism exists produces.
+    }
+    check("7a1. verify_decision_provenance rejects a hand-typed record with no provenance_hash at all",
+          verify_decision_provenance(hand_typed_no_hash) is False)
+    check("7a2. automation_permission_valid rejects it too, despite every other field being correct",
+          automation_permission_valid(hand_typed_no_hash, engagement, snapshot) is False)
+
+    hand_typed_wrong_hash = dict(hand_typed_no_hash, provenance_hash="deadbeef" * 8)
+    check("7b1. verify_decision_provenance rejects a hand-typed record carrying a plausible-but-wrong hash",
+          verify_decision_provenance(hand_typed_wrong_hash) is False)
+    check("7b2. automation_permission_valid rejects the wrong-hash record too",
+          automation_permission_valid(hand_typed_wrong_hash, engagement, snapshot) is False)
+
+    check("7c. verify_decision_provenance accepts a legitimately-constructed record "
+          "(built only via create_decision_request + transition_decision)",
+          verify_decision_provenance(approved_decision) is True
+          and automation_permission_valid(approved_decision, engagement, snapshot) is True)
+
+    tampered_decided_by = dict(approved_decision, decided_by="attacker-controlled-value")
+    check("7d. altering decided_by after hashing (without recomputing) fails the recompute check",
+          verify_decision_provenance(tampered_decided_by) is False
+          and automation_permission_valid(tampered_decided_by, engagement, snapshot) is False)
+
+    tampered_decided_at = dict(approved_decision, decided_at="2099-01-01T00:00:00Z")
+    check("7e. altering decided_at after hashing (without recomputing) fails the recompute check",
+          verify_decision_provenance(tampered_decided_at) is False)
+
+    # 7f. project_safety_checkpoint (SAFETY_CHECKPOINT consumer) rejects a
+    # hand-typed forged safety decision the same way.
+    hand_typed_safety = {
+        "decision_id": "safety_checkpoint::forged-test::forged", "decision_type": "SAFETY_CHECKPOINT",
+        "status": "APPROVED", "requested_at": "t0", "decided_at": "t1", "decision": "APPROVED",
+        "rationale": "approved", "evidence_references": [], "applies_to": safety_test_id,
+        "decided_by": "user", "decided_via_channel": HUMAN_DECISION_CHANNEL,
+        "policy_snapshot_reference": "",
+        "provenance_hash": "0" * 64,  # syntactically valid-looking, but not a real recomputed hash
+    }
+    check("7f. project_safety_checkpoint rejects a hand-typed forged SAFETY_CHECKPOINT record",
+          project_safety_checkpoint(hand_typed_safety, safety_test_id)["satisfied"] is False)
+
+    # 7g. promote_to_accepted_finding (FINDING_VALIDITY consumer) rejects a
+    # hand-typed forged finding-validity decision.
+    hand_typed_finding = dict(finding_decision_accepted, decided_by="attacker-controlled-value")
+    try:
+        promote_to_accepted_finding(candidate, hand_typed_finding)
+        forged_finding_promoted = True
+    except PermissionError:
+        forged_finding_promoted = False
+    check("7g. promote_to_accepted_finding rejects a tampered/forged FINDING_VALIDITY record",
+          not forged_finding_promoted)
+
+    # 7h. authorize_submission (SUBMISSION_SIGNOFF consumer) rejects a
+    # hand-typed forged submission-signoff decision.
+    hand_typed_submission = dict(submission_approved_correct, applies_to=submission_signoff_applies_to(report_x))
+    hand_typed_submission["decided_by"] = "attacker-controlled-value"  # tamper without rehashing
+    check("7h. authorize_submission rejects a tampered/forged SUBMISSION_SIGNOFF record",
+          authorize_submission(report_x, hand_typed_submission) is False)
+
+    # Note: test_tier3_bootstrap_authorization.py's own _require_approved_decision
+    # (the Tier-3 bootstrap consumer) gets the equivalent forged-record check
+    # in that file's own test suite, not here -- this module stays a leaf
+    # with no dependency on that downstream consumer, matching this
+    # project's existing one-directional dependency convention.
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1
