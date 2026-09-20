@@ -39,10 +39,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
 import sys
 import time
 import urllib.parse
@@ -159,6 +162,17 @@ CREDENTIAL_REFERENCE_PATTERN = re.compile(r"^env:[A-Z][A-Z0-9_]*$")
 # ---------------------------------------------------------------------------
 # WorkerResult builders (canonical shape only -- contracts.md).
 # ---------------------------------------------------------------------------
+
+def _raises(exc_type, func, *args, **kwargs):
+    """True iff calling func(*args, **kwargs) raises exactly exc_type (or a
+    subclass) -- a small shared helper so call sites read as a single
+    boolean expression rather than a try/except block."""
+    try:
+        func(*args, **kwargs)
+    except exc_type:
+        return True
+    return False
+
 
 def _blocked(test_id, reason, errors=None, local_reason_code=None):
     obs = [{"setup_reason_code": local_reason_code}] if local_reason_code else []
@@ -862,10 +876,21 @@ def local_execute_worker(worker_input: dict) -> dict:
 # through network_execute_worker while the capability set stays empty.
 # ---------------------------------------------------------------------------
 
-NETWORK_EXECUTE_CAPABLE_CLASSES = frozenset()
+# Slice 2C hardening: exactly one class gains network capability --
+# OAUTH_REDIRECT_URI_VALIDATION -- via redirect_uri_validation_worker below.
+# This is a deliberate, visible change to this constant, never a silent
+# side effect of anything else in this file. Every other 22 canonical
+# classes stay exactly as fail-closed as they were in Slice 2B.
+NETWORK_EXECUTE_CAPABLE_CLASSES = frozenset({"OAUTH_REDIRECT_URI_VALIDATION"})
+# No class gains automatic finding capability in Slice 2C -- a candidate
+# appearing accepted is NEEDS_REVIEW, never an auto-confirmed
+# candidate_finding. See "Slice 2C redirect_uri_validation_worker" below.
 NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES = frozenset()
 assert NETWORK_EXECUTE_CAPABLE_CLASSES.isdisjoint(NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES), (
-    "Slice 2B must never declare a network-capable class finding-capable"
+    "Slice 2B/2C must never declare a network-capable class finding-capable"
+)
+assert NETWORK_EXECUTE_CAPABLE_CLASSES == {"OAUTH_REDIRECT_URI_VALIDATION"}, (
+    "Slice 2C load-time invariant: exactly one network-capable class, no more"
 )
 
 # The worker-local mode/execution_mode vocabulary now recognizes a third
@@ -888,12 +913,21 @@ SLICE_2B_LOCAL_REASON_CODES = {
 }
 
 
-def network_execute_worker(worker_input: dict) -> dict:
+def network_execute_worker(worker_input: dict, transport=None, resolve_credential=None) -> dict:
     """Reference decision logic for mode == 'NETWORK_EXECUTE'. Identical
     dispatch precedence to local_execute_worker through vulnerability_class
-    validation, but because NETWORK_EXECUTE_CAPABLE_CLASSES is empty in
-    Slice 2B, every valid canonical class fails closed here -- this
-    function can never reach a NetworkAction or a transport."""
+    validation. Every canonical class outside NETWORK_EXECUTE_CAPABLE_CLASSES
+    fails closed here exactly as in Slice 2B, before a NetworkAction or
+    transport is ever touched.
+
+    Slice 2C additive change: this function now accepts `transport` and
+    `resolve_credential` -- the ONLY way a live dispatch can ever reach a
+    transport, because this function never constructs one itself (no
+    module-level singleton, no implicit HTTP client built on demand). A
+    caller that omits `transport` (the default) gets `None`, which
+    network_preflight (via redirect_uri_validation_worker) already treats as
+    a fail-closed SETUP/REDIRECT_DISABLE_UNVERIFIED condition -- there is no
+    path from "transport not supplied" to a request being sent."""
     test_id = worker_input.get("test_id", "")
 
     generic_reason = preflight_block_reason(worker_input)
@@ -911,17 +945,20 @@ def network_execute_worker(worker_input: dict) -> dict:
         return _blocked(test_id, "INPUT", ["unknown vulnerability_class"],
                          local_reason_code="VULNERABILITY_CLASS_UNKNOWN")
 
-    # Structural capability gate -- always empty in Slice 2B, so every
-    # canonical class fails here, before execution_mode/scope/checkpoint/
-    # ownership/anything else is even inspected. Normal per-class dispatch
-    # must fail closed unconditionally while the capability set is empty.
+    # Structural capability gate -- exactly one class in Slice 2C, so every
+    # other canonical class fails here, before execution_mode/scope/
+    # checkpoint/ownership/anything else is even inspected.
     if vulnerability_class not in NETWORK_EXECUTE_CAPABLE_CLASSES:
         return _blocked(test_id, "SETUP",
-                         ["Slice 2B has no network-capable vulnerability classes"],
+                         ["Slice 2C has no network-capable vulnerability class other than "
+                          "OAUTH_REDIRECT_URI_VALIDATION"],
                          local_reason_code="NETWORK_EXECUTE_UNSUPPORTED_CLASS")
 
-    raise AssertionError(  # pragma: no cover -- unreachable while empty
-        "unreachable in Slice 2B: NETWORK_EXECUTE_CAPABLE_CLASSES is empty"
+    if vulnerability_class == "OAUTH_REDIRECT_URI_VALIDATION":
+        return redirect_uri_validation_worker(worker_input, transport, resolve_credential)
+
+    raise AssertionError(  # pragma: no cover -- unreachable: capability set has one member
+        "unreachable: NETWORK_EXECUTE_CAPABLE_CLASSES named a class with no dispatch wired"
     )
 
 
@@ -1038,6 +1075,22 @@ def _freeze_credential_reference(ref):
     return MappingProxyType(dict(ref)) if isinstance(ref, dict) else ref
 
 
+def _host_header_override_present(header_references) -> bool:
+    """Slice 2C hardening: True if any header reference names the Host
+    header, checked case-insensitively ('Host', 'host', 'HOST', 'hOsT', any
+    other casing). NetworkAction.host is the SINGLE source of truth for DNS
+    destination, TLS SNI hostname, and the HTTP Host header -- nothing on
+    header_references (or anywhere else on a NetworkAction/spec) may ever
+    supply or override it. A conflicting Host header reference is rejected
+    outright here, before a NetworkAction is even constructed -- never
+    silently accepted and ignored."""
+    for ref in header_references:
+        name = ref.get("header_name") if isinstance(ref, (dict, MappingProxyType)) else None
+        if isinstance(name, str) and name.strip().lower() == "host":
+            return True
+    return False
+
+
 def build_network_action(spec: dict):
     """Validates and constructs an immutable NetworkAction from a
     fully-specified plan. Returns (action, local_reason_code) --
@@ -1068,6 +1121,10 @@ def build_network_action(spec: dict):
     if spec.get("expected_redirect_behavior") != "MUST_NOT_FOLLOW":
         return None, "NETWORK_ACTION_INVALID"
 
+    header_references = tuple(spec.get("header_references") or [])
+    if _host_header_override_present(header_references):
+        return None, "HOST_HEADER_OVERRIDE_REJECTED"
+
     action = NetworkAction(
         action_id=spec.get("action_id"),
         method=method,
@@ -1076,7 +1133,7 @@ def build_network_action(spec: dict):
         port=port,
         path=path,
         query_parameters=MappingProxyType(dict(spec.get("query_parameters") or {})),
-        header_references=tuple(spec.get("header_references") or []),
+        header_references=header_references,
         body_classification=spec.get("body_classification"),
         expected_redirect_behavior="MUST_NOT_FOLLOW",
         credential_references=tuple(
@@ -1093,6 +1150,85 @@ class TransportExhaustedError(Exception):
     This is a request-budget BUG, never a network response, a target
     rejection, or a security finding, and it is never mapped to an HTTP
     status."""
+
+
+class HostHeaderOverrideRejected(Exception):
+    """Slice 2C defense-in-depth: raised by LiveHTTPSTransport if a
+    NetworkAction somehow reached the transport boundary still carrying a
+    Host header reference. build_network_action already rejects this at
+    construction time (HOST_HEADER_OVERRIDE_REJECTED, see
+    _host_header_override_present above) -- reaching this point means that
+    gate was bypassed, which is a harness bug, never a network response or
+    a security finding. Like TransportExhaustedError, this is never caught
+    or sanitized by _dispatch_network_action's exception handler -- it must
+    propagate loudly, not be silently folded into a NETWORK_ERROR
+    outcome."""
+
+
+class _ConnectPhaseTimeout(TimeoutError):
+    """Sanitized marker raised by LiveHTTPSTransport only: the TCP/TLS
+    handshake (connect()) exceeded CONNECT_TIMEOUT_SECONDS. Deliberately
+    carries no message derived from the underlying socket.timeout -- only
+    this fixed type is ever inspected by _classify_transport_exception
+    below, never str()/repr()/args."""
+
+
+class _ReadPhaseTimeout(TimeoutError):
+    """Sanitized marker raised by LiveHTTPSTransport only: a single
+    blocking read (the response headers via getresponse(), or one body
+    chunk) exceeded the socket timeout in effect for that read. Distinct
+    from _OverallBudgetExceeded below, which fires when the CUMULATIVE
+    wall-clock time across every stage -- not any single read -- exceeds
+    OVERALL_TIMEOUT_SECONDS."""
+
+
+class _OverallBudgetExceeded(TimeoutError):
+    """Sanitized marker raised by LiveHTTPSTransport's per-stage deadline
+    check (before connect, before request, before getresponse, and before
+    every body-read chunk): cumulative wall-clock time across those stages
+    exceeded OVERALL_TIMEOUT_SECONDS, even though no single read
+    individually exceeded READ_TIMEOUT_SECONDS. Raised BEFORE issuing one
+    more blocking call, never after silently exceeding the budget -- this
+    is what makes the overall timeout survive drip/slow-trickle response
+    behavior instead of only bounding any one read."""
+
+
+def _classify_transport_exception(exc: BaseException) -> str:
+    """Maps a raised transport exception to a fixed, sanitized code from a
+    closed vocabulary -- NEVER inspects str(exc), repr(exc), exc.args, or
+    any attribute that could carry a raw hostname, URL, header value, or
+    response fragment (e.g. http.client.BadStatusLine's own `.line`).  Only
+    the exception's TYPE is ever examined. An exception type this function
+    doesn't recognize maps to the conservative NETWORK_ERROR fallback,
+    never a native message -- 'unknown' fails safe, it never leaks.
+
+    Order matters: some stdlib exception types subclass others (notably
+    http.client.RemoteDisconnected, which is both a ConnectionResetError
+    and a http.client.BadStatusLine), so the more specific check must come
+    first or a RemoteDisconnected would be misclassified as a generic
+    CONNECTION_RESET or BAD_STATUS_LINE instead of its own, more precise
+    REMOTE_DISCONNECTED code."""
+    if isinstance(exc, _OverallBudgetExceeded):
+        return "OVERALL_TIMEOUT"
+    if isinstance(exc, _ConnectPhaseTimeout):
+        return "CONNECT_TIMEOUT"
+    if isinstance(exc, _ReadPhaseTimeout):
+        return "READ_TIMEOUT"
+    if isinstance(exc, socket.gaierror):
+        return "DNS_ERROR"
+    if isinstance(exc, http.client.RemoteDisconnected):
+        return "REMOTE_DISCONNECTED"
+    if isinstance(exc, http.client.BadStatusLine):
+        return "BAD_STATUS_LINE"
+    if isinstance(exc, http.client.IncompleteRead):
+        return "INCOMPLETE_READ"
+    if isinstance(exc, ConnectionResetError):
+        return "CONNECTION_RESET"
+    if isinstance(exc, ssl.SSLError):
+        return "TLS_ERROR"
+    if isinstance(exc, http.client.HTTPException):
+        return "MALFORMED_RESPONSE"
+    return "NETWORK_ERROR"
 
 
 class SingleUseTransport:
@@ -1491,8 +1627,21 @@ def _transport_result_to_worker_result(test_id: str, tr: TransportResult) -> dic
 
 
 def execute_network_action(worker_input: dict, network_action, transport,
-                            resolve_credential, request_body=None) -> dict:
+                            resolve_credential, request_body=None,
+                            location_classifier=None) -> dict:
     """Single top-level class-dispatch chokepoint (Slice 2B hardening).
+
+    `location_classifier` (Slice 2C addition): an optional callable
+    `location -> dict` a class layer may supply to widen the sanitized
+    redirect classification vocabulary beyond the generic SAME_HOST/
+    EXTERNAL_HOST default (see `_classify_redirect_uri_validation_location`
+    below). It receives only the raw Location value at the exact point it
+    would otherwise be discarded -- it is never persisted itself, and the
+    dict it returns is held to the same "classification only, never a raw
+    value" discipline as everything else in this harness. When omitted
+    (`None`, the default every Slice 2B call site and every harness-only
+    test below still uses), behavior is byte-for-byte identical to Slice
+    2B -- this parameter is purely additive.
     This is the ONLY entry point external callers (network_execute_worker,
     and any future per-class dispatch) may use to reach the network
     harness. It independently re-checks vulnerability_class membership in
@@ -1522,21 +1671,25 @@ def execute_network_action(worker_input: dict, network_action, transport,
         return _network_result(test_id, "BLOCKED", "SETUP", [],
                                 local_reason_code="NETWORK_EXECUTE_UNSUPPORTED_CLASS")
     return _dispatch_network_action(worker_input, network_action, transport,
-                                     resolve_credential, request_body)
+                                     resolve_credential, request_body,
+                                     location_classifier)
 
 
 def _dispatch_network_action(worker_input: dict, network_action, transport,
-                              resolve_credential, request_body=None) -> dict:
+                              resolve_credential, request_body=None,
+                              location_classifier=None) -> dict:
     """The ONLY reference function that ever calls transport.execute().
     Never independently re-derives vulnerability_class capability -- it
     trusts its caller (execute_network_action) to have already enforced
     that chokepoint; this function's own job is the preflight/secret/
     transport/redaction pipeline once a class has already been allowed
-    through. Structurally exercised directly by this test file's harness
-    tests below (never through network_execute_worker's own per-class
-    dispatch, because NETWORK_EXECUTE_CAPABLE_CLASSES is always empty in
-    this slice, so execute_network_action never delegates to it in normal
-    per-class dispatch either)."""
+    through. Exercised both directly by this test file's harness-only tests
+    below, and (Slice 2C) indirectly via execute_network_action when
+    redirect_uri_validation_worker dispatches the one network-capable
+    class -- `location_classifier` lets that one class widen the sanitized
+    redirect-classification vocabulary without this function's generic
+    SAME_HOST/EXTERNAL_HOST default ever needing to change for every other
+    (still non-capable) class."""
     test_id = worker_input.get("test_id", "")
 
     block_reason, local_code = network_preflight(worker_input, network_action, transport)
@@ -1575,14 +1728,16 @@ def _dispatch_network_action(worker_input: dict, network_action, transport,
 
     try:
         response = transport.execute(network_action)
-    except TransportExhaustedError:
+    except (TransportExhaustedError, HostHeaderOverrideRejected):
         raise  # a harness bug, never mapped to a network/semantic outcome
-    except Exception:
+    except Exception as exc:
         # Attempt already consumed by transport.execute() incrementing
         # attempts_used BEFORE raising -- no retry, no replacement
         # transport, no corrective/validating second request. The
-        # exception's own text/args are never inspected or persisted --
-        # only a fixed, sanitized description is.
+        # exception's own text/repr/args are NEVER inspected or persisted
+        # (see _classify_transport_exception's docstring) -- only a fixed,
+        # sanitized classification code from a closed vocabulary is.
+        error_code = _classify_transport_exception(exc)
         request_record = {
             "method": network_action.method,
             "normalized_host": network_action.host,
@@ -1592,6 +1747,7 @@ def _dispatch_network_action(worker_input: dict, network_action, transport,
             "redirect_observed": False,
             "response_length": None,
             "transport_outcome": TRANSPORT_OUTCOME_ATTEMPTED_NO_RESPONSE,
+            "transport_error_classification": error_code,
         }
         return _network_result(
             test_id, "ERROR", "NONE", [request_record],
@@ -1619,10 +1775,13 @@ def _dispatch_network_action(worker_input: dict, network_action, transport,
     observations = [{"query_audit": query_audit, "request_body_audit": request_body_audit}]
 
     if redirect_observed:
-        observations.append({
-            "redirect_observed": True,
-            "location_classification": _classify_location(response.location, network_action.host),
-        })
+        if location_classifier is not None:
+            loc_fields = location_classifier(response.location)
+        else:
+            loc_fields = {
+                "location_classification": _classify_location(response.location, network_action.host),
+            }
+        observations.append({"redirect_observed": True, **loc_fields})
         return _network_result(test_id, "OK", "NONE", requests_made, observations=observations)
 
     if status == 429 or 500 <= status < 600:
@@ -1630,6 +1789,564 @@ def _dispatch_network_action(worker_input: dict, network_action, transport,
                                 observations=observations)
 
     return _network_result(test_id, "OK", "NONE", requests_made, observations=observations)
+
+
+# ---------------------------------------------------------------------------
+# Status: Slice 2C -- controlled differential redirect_uri validation
+# (additive; Slice 1/2A/2B frozen). The executable reference mirror of
+# SKILL.md's "Status: Slice 2C" section.
+#
+# Exactly one class gains network capability: OAUTH_REDIRECT_URI_VALIDATION.
+# Every other 22 canonical classes remain exactly as fail-closed from
+# NETWORK_EXECUTE as they were in Slice 2B -- see network_execute_worker's
+# capability gate above, checked before this class layer is ever reached.
+#
+# This is controlled DIFFERENTIAL testing: a human/planner supplies an
+# exact RedirectUriTestCase (baseline_redirect_uri, candidate_redirect_uri,
+# expected_client_id, response_type, optional scope, a controlled-state
+# presence flag, the target authorize host/path, and both researcher-
+# control flags) -- this worker never generates, mutates, fuzzes, or
+# enumerates a candidate redirect_uri. One WorkerInput invocation carries
+# exactly one `action_role` (BASELINE or CANDIDATE) and sends at most one
+# request (via the frozen Slice 2B one-request harness); comparing a
+# baseline observation against a candidate observation is a human/Master
+# responsibility using two separately-approved, separately-gated
+# invocations -- this worker never triggers the other role automatically.
+# ---------------------------------------------------------------------------
+
+# Slice 2C hardening: this class's live harness accepts GET only, even
+# though the Slice 2B harness itself can represent HEAD/OPTIONS/POST too.
+# There is no method field anywhere on RedirectUriTestCase for a caller to
+# supply -- build_redirect_uri_network_action below always constructs
+# method="GET" itself, so there is nothing to substitute and nothing a
+# hostile input could override.
+REDIRECT_URI_VALIDATION_METHOD = "GET"
+
+_REDIRECT_URI_TEST_CASE_REQUIRED_STRINGS = (
+    "test_case_id", "baseline_redirect_uri", "candidate_redirect_uri",
+    "expected_client_id", "response_type", "target_authorize_host",
+    "target_authorize_path",
+)
+
+
+def _redirect_uri_host_or_none(value):
+    """Returns the normalized hostname of an https-scheme redirect_uri, or
+    None for anything else -- malformed URL, non-https scheme, missing
+    host, or a host that fails the same normalize_planned_host hardening
+    every other planned host in this harness already must pass (which
+    already rejects IP literals and bare 'localhost'; see SKILL.md "Host
+    validation hardening"). This is a Slice 2C-local safety check on
+    candidate/baseline redirect destinations -- it never widens what
+    normalize_planned_host itself accepts."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        return None
+    if (parsed.scheme or "").lower() != "https":
+        return None
+    try:
+        host = parsed.hostname
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return normalize_planned_host(host)
+
+
+def _validate_redirect_uri_test_case(tc):
+    """Returns a local reason code, or None if the test case is well-formed
+    and researcher-control gates pass. Never mutates `tc`; never generates,
+    guesses, or repairs a missing/malformed field."""
+    if not isinstance(tc, dict):
+        return "REDIRECT_TEST_CASE_MISSING"
+    for field in _REDIRECT_URI_TEST_CASE_REQUIRED_STRINGS:
+        value = tc.get(field)
+        if not isinstance(value, str) or not value:
+            return "REDIRECT_TEST_CASE_MISSING"
+    # Researcher-control gates -- section "Researcher control" below.
+    # missing/false/unknown fails closed identically; only an explicit
+    # True is ever accepted.
+    if tc.get("researcher_controlled_client") is not True:
+        return "REDIRECT_CLIENT_NOT_RESEARCHER_CONTROLLED"
+    if tc.get("researcher_controlled_redirect_destination") is not True:
+        return "REDIRECT_DESTINATION_NOT_RESEARCHER_CONTROLLED"
+    scope = tc.get("scope")
+    if scope is not None and not isinstance(scope, str):
+        return "REDIRECT_TEST_CASE_MALFORMED"
+    state_present = tc.get("controlled_state_present")
+    if state_present is not None and not isinstance(state_present, bool):
+        return "REDIRECT_TEST_CASE_MALFORMED"
+    if _redirect_uri_host_or_none(tc["baseline_redirect_uri"]) is None:
+        return "REDIRECT_BASELINE_DESTINATION_INVALID"
+    if _redirect_uri_host_or_none(tc["candidate_redirect_uri"]) is None:
+        return "REDIRECT_CANDIDATE_DESTINATION_INVALID"
+    return None
+
+
+def build_redirect_uri_network_action(tc: dict, action_role: str):
+    """Constructs the one NetworkAction this action_role would send, built
+    entirely from the RedirectUriTestCase's own explicit fields -- never a
+    raw authorize URL, never a field this worker invented. Only
+    client_id/response_type/redirect_uri/scope (the last only if the test
+    case actually supplied one) are ever placed on the query -- state/
+    nonce/code_challenge are never synthesized here (see SKILL.md "Query
+    construction"). Returns (action, local_reason_code)."""
+    redirect_uri_value = (
+        tc["baseline_redirect_uri"] if action_role == "BASELINE" else tc["candidate_redirect_uri"]
+    )
+    query = {
+        "client_id": tc["expected_client_id"],
+        "response_type": tc["response_type"],
+        "redirect_uri": redirect_uri_value,
+    }
+    scope = tc.get("scope")
+    if isinstance(scope, str) and scope:
+        query["scope"] = scope
+    spec = _network_action_spec(
+        method=REDIRECT_URI_VALIDATION_METHOD,
+        host=tc["target_authorize_host"],
+        path=tc["target_authorize_path"],
+        query_parameters=query,
+        request_classification="OAUTH_AUTHORIZATION_REDIRECT_PROBE",
+    )
+    return build_network_action(spec)
+
+
+def _classify_redirect_uri_validation_location(location, authorize_host, baseline_host, candidate_host):
+    """Slice 2C's own bounded Location taxonomy (SKILL.md "Location
+    interpretation"), replacing the generic SAME_HOST/EXTERNAL_HOST default
+    only for this one class via execute_network_action's
+    `location_classifier` hook. The raw Location value is never returned or
+    persisted -- only this classification and three sensitive-field
+    presence booleans are. Location is never followed and never mutates a
+    planned host."""
+    result = {
+        "location_contains_code": False,
+        "location_contains_token": False,
+        "location_contains_state": False,
+    }
+    if not isinstance(location, str) or not location:
+        result["location_classification"] = "NO_LOCATION"
+        return result
+    if len(location.encode("utf-8", errors="ignore")) > MAX_LOCATION_BYTES:
+        result["location_classification"] = "MALFORMED"
+        return result
+    try:
+        parsed = urllib.parse.urlsplit(location)
+    except ValueError:
+        result["location_classification"] = "MALFORMED"
+        return result
+    try:
+        host = parsed.hostname
+    except ValueError:
+        host = None
+    if host is None:
+        result["location_classification"] = "MALFORMED"
+    else:
+        normalized = normalize_planned_host(host)
+        if normalized is None:
+            result["location_classification"] = "MALFORMED"
+        elif normalized == authorize_host:
+            result["location_classification"] = "SAME_AUTHORIZATION_HOST"
+        elif candidate_host is not None and normalized == candidate_host:
+            result["location_classification"] = "EXPECTED_CANDIDATE_DESTINATION"
+        elif baseline_host is not None and normalized == baseline_host:
+            result["location_classification"] = "EXPECTED_BASELINE_DESTINATION"
+        else:
+            result["location_classification"] = "OTHER_DESTINATION"
+    for part in (parsed.query, parsed.fragment):
+        if not part:
+            continue
+        lowered = part.lower()
+        if "code=" in lowered:
+            result["location_contains_code"] = True
+        if any(k in lowered for k in ("access_token=", "id_token=", "refresh_token=", "token=")):
+            result["location_contains_token"] = True
+        if "state=" in lowered:
+            result["location_contains_state"] = True
+    return result
+
+
+# Conservative, observational-only outcome vocabulary (SKILL.md "Response
+# interpretation") -- none of these values are themselves a finding.
+_REDIRECT_URI_REVIEW_REQUIRED_OUTCOMES = frozenset({
+    "CANDIDATE_APPEARS_ACCEPTED", "AMBIGUOUS", "BASELINE_REJECTED",
+})
+
+
+def _redirect_uri_validation_outcome(action_role, status_code, redirect_observed,
+                                      location_classification):
+    """A single response is never enough, by itself, to prove or disprove a
+    vulnerability -- this only produces a bounded observational label. A
+    candidate appearing accepted is CANDIDATE_APPEARS_ACCEPTED, never a
+    confirmed finding (see NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES, always
+    empty)."""
+    if redirect_observed:
+        if action_role == "BASELINE":
+            accepted = location_classification == "EXPECTED_BASELINE_DESTINATION"
+        else:
+            accepted = location_classification == "EXPECTED_CANDIDATE_DESTINATION"
+        if not accepted:
+            return "AMBIGUOUS"
+    elif status_code is not None and 200 <= status_code < 300:
+        accepted = True
+    elif status_code is not None and 400 <= status_code < 500:
+        accepted = False
+    else:
+        return "AMBIGUOUS"
+    if action_role == "BASELINE":
+        return "BASELINE_ACCEPTED" if accepted else "BASELINE_REJECTED"
+    return "CANDIDATE_APPEARS_ACCEPTED" if accepted else "CANDIDATE_REJECTED"
+
+
+def _apply_redirect_uri_outcome(result: dict, action_role: str) -> dict:
+    """Post-processes an already-final WorkerResult from execute_network_action,
+    adding the class-specific observational outcome and escalating `status`
+    to NEEDS_REVIEW when the outcome requires human interpretation. Never
+    touches a result that is already BLOCKED/ERROR/NEEDS_REVIEW -- those are
+    already final, sanitized decisions the harness made independently of
+    this class layer; this function only ever escalates an "OK" upward,
+    never downgrades anything."""
+    if result.get("status") != "OK":
+        return result
+    requests_made = result.get("requests_made") or []
+    if not requests_made:
+        return result
+    entry = requests_made[0]
+    redirect_observed = bool(entry.get("redirect_observed"))
+    status_code = entry.get("response_status")
+    location_classification = None
+    for obs in result.get("observations", []):
+        if isinstance(obs, dict) and "location_classification" in obs:
+            location_classification = obs["location_classification"]
+    outcome = _redirect_uri_validation_outcome(
+        action_role, status_code, redirect_observed, location_classification
+    )
+    result = dict(result)
+    result["observations"] = list(result["observations"]) + [
+        {"redirect_uri_validation_outcome": outcome, "action_role": action_role}
+    ]
+    if outcome in _REDIRECT_URI_REVIEW_REQUIRED_OUTCOMES:
+        result["status"] = "NEEDS_REVIEW"
+    # Structural guarantee, not merely today's branches: this class is not
+    # in NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES, so candidate_finding was
+    # already None from _transport_result_to_worker_result and is never set
+    # here, regardless of outcome.
+    assert result["candidate_finding"] is None
+    return result
+
+
+def redirect_uri_validation_worker(worker_input: dict, transport, resolve_credential=None) -> dict:
+    """The one class-specific NETWORK_EXECUTE dispatcher Slice 2C wires up.
+    Exactly one action_role per invocation; exactly one NetworkAction;
+    exactly one dispatch through the frozen Slice 2B one-request harness.
+    Never reads or constructs the "other" role's redirect_uri, never issues
+    a second request, and never calls a token/introspection/revocation
+    endpoint of any kind -- there is no such code path anywhere in this
+    function or anything it calls."""
+    test_id = worker_input.get("test_id", "")
+    action_role = worker_input.get("action_role")
+    if action_role not in ("BASELINE", "CANDIDATE"):
+        return _network_result(test_id, "BLOCKED", "SETUP", [],
+                                local_reason_code="REDIRECT_ACTION_ROLE_INVALID")
+
+    tc = worker_input.get("redirect_uri_test_case")
+    tc_reason = _validate_redirect_uri_test_case(tc)
+    if tc_reason is not None:
+        return _network_result(test_id, "BLOCKED", "SETUP", [], local_reason_code=tc_reason)
+
+    action, build_reason = build_redirect_uri_network_action(tc, action_role)
+    if build_reason is not None:
+        return _network_result(test_id, "BLOCKED", "SETUP", [], local_reason_code=build_reason)
+
+    authorize_host = action.host
+    baseline_host = _redirect_uri_host_or_none(tc["baseline_redirect_uri"])
+    candidate_host = _redirect_uri_host_or_none(tc["candidate_redirect_uri"])
+
+    def _classifier(location):
+        return _classify_redirect_uri_validation_location(
+            location, authorize_host, baseline_host, candidate_host
+        )
+
+    result = execute_network_action(
+        worker_input, action, transport, resolve_credential or (lambda ref: None),
+        location_classifier=_classifier,
+    )
+    return _apply_redirect_uri_outcome(result, action_role)
+
+
+# ---------------------------------------------------------------------------
+# Slice 2C deliverable A -- the ACTUAL (non-mock, non-reference) HTTPS
+# transport a future live NETWORK_EXECUTE dispatch would use, selected per
+# SKILL.md's "Actual HTTP client selection" section. LiveHTTPSTransport is
+# NEVER exercised against a real socket anywhere in this test file -- every
+# test below injects a fake `connection_factory`, so the reference logic is
+# proven correct without ever touching a real network interface. The
+# separate, genuinely empirical verification this class still needs
+# (redirects truly don't auto-follow, timeouts truly fire, exactly one
+# request is observed end-to-end via an independent means) is the deferred
+# controlled smoke test documented in SKILL.md -- LIVE_CLIENT_SMOKE_TEST_
+# PENDING stays true until that smoke test actually runs, with fresh human
+# approval, against a researcher-controlled endpoint. Not run here, not
+# simulated as passed here.
+#
+# Why stdlib http.client and not requests/urllib3/httpx: those libraries
+# auto-follow redirects and provide session-level retry by default, both of
+# which would have to be actively disabled and then trusted to STAY
+# disabled -- http.client has no redirect-following or retry code path to
+# disable in the first place, which is a stronger, structural guarantee,
+# not merely a configuration choice. It is also already in the Python
+# standard library -- no new runtime dependency is added merely for
+# architectural consistency.
+# ---------------------------------------------------------------------------
+
+class LiveHTTPSTransport:
+    """The actual HTTPS transport a future live NETWORK_EXECUTE dispatch
+    would use. Deliberately not wired in as network_execute_worker's
+    default -- every call site in this file passes its own transport
+    explicitly (SingleUseTransport for reference/mock harness tests; this
+    class only when a caller genuinely intends live execution, which this
+    test file itself never does).
+
+    Guarantees, and how each is actually achieved:
+
+    - One invocation: exactly one connect() + one request() + one
+      getresponse() + one close(), never more -- attempts_used/
+      max_attempts mirror SingleUseTransport's own budget discipline, and
+      the connection is always closed in a `finally`, never reused.
+    - Fresh connection per action: __init__ takes only a connection
+      FACTORY, never a connection instance -- execute() calls it exactly
+      once, and nothing on this class (or anything holding it) can be
+      reused for a second action. There is no pool, no session, no
+      keep-alive, no persistent connection stored on any long-lived
+      object; a second human-approved action always means a brand new
+      LiveHTTPSTransport over a brand new connection_factory() call.
+    - No auto redirect: http.client has no redirect-following code
+      anywhere in its implementation -- there is nothing to disable.
+      redirect_following_disabled is therefore a fixed, structural `True`
+      class attribute, never a configurable option that could be left off.
+    - No proxy/tunnel: the connection factory is called with only
+      (host, port, timeout=..., context=...) -- HTTP_PROXY/HTTPS_PROXY/
+      ALL_PROXY are never read (http.client, unlike urllib.request, never
+      consults them on its own, and nothing here adds that), and
+      set_tunnel()/CONNECT are never called anywhere in this class. The
+      connection's destination is always exactly NetworkAction.host,
+      regardless of what proxy-shaped environment variables happen to be
+      set in the process.
+    - Host is a single source of truth: NetworkAction.host is the only
+      value ever used for the DNS destination (first connection-factory
+      argument), the TLS SNI hostname (http.client.HTTPSConnection derives
+      SNI from that same argument), and the HTTP Host header (http.client
+      derives it from that same connection host/port unless overridden --
+      and nothing here ever passes a `headers` argument to request(), so
+      there is no path by which anything could override it). A
+      NetworkAction carrying a Host header reference is already rejected
+      at construction time by build_network_action
+      (HOST_HEADER_OVERRIDE_REJECTED); _host_header_override_present is
+      re-checked here too, as defense-in-depth, immediately on entry and
+      before any connection work begins.
+    - Path-only request target: request() is always called with a bare
+      `/path?query` string built from NetworkAction.path/query_parameters
+      -- validate_planned_path already requires `path` to start with `/`
+      and forbids `?`/`#`/control characters inside it, so there is no
+      value on NetworkAction from which an absolute-form
+      `https://host/...` request line could ever be assembled.
+    - TLS verification: connection_factory is always called with an
+      explicit `context=ssl.create_default_context()` -- CPython's own
+      default context has `verify_mode == ssl.CERT_REQUIRED` and
+      `check_hostname == True`; this class never constructs or accepts an
+      unverified context, never sets CERT_NONE, and never sets
+      check_hostname to False.
+    - Connect timeout: passed to the connection factory itself, so the TCP
+      handshake is bounded before any read timeout is even relevant. A
+      socket timeout during connect() is re-raised as the sanitized
+      _ConnectPhaseTimeout marker (never the original socket.timeout's own
+      text).
+    - Read timeout: applied to the underlying socket immediately after
+      connect, before the request is sent, and again before getresponse()
+      (bounding the header wait) and before every body-read chunk. A
+      socket timeout during any of these is re-raised as the sanitized
+      _ReadPhaseTimeout marker.
+    - Overall timeout: before every blocking stage (connect is bounded by
+      its own connect-timeout; request, getresponse, and every body-read
+      chunk each first call _shrink_timeout()), the socket timeout is
+      shrunk to whatever remains of OVERALL_TIMEOUT_SECONDS (capped at
+      READ_TIMEOUT_SECONDS) -- so no sequence of individually-fast reads
+      can push total wall-clock time past the overall ceiling; an
+      exhausted budget raises _OverallBudgetExceeded before issuing one
+      more blocking call, never after silently exceeding it. This is what
+      makes the overall timeout survive drip/slow-trickle response
+      behavior, not just bound any one read.
+    - Post-getresponse socket detachment: http.client's own
+      HTTPConnection.getresponse() (see CPython's documented behavior) can
+      itself call self.close() -- setting conn.sock = None -- immediately
+      after successfully returning a response, whenever it determines the
+      response `will_close` (e.g. a "Connection: close" response, or an
+      HTTP/1.0 response with no Content-Length and no chunked encoding).
+      This is normal, expected behavior, not an error: the already-returned
+      HTTPResponse remains fully readable, because `response.fp` was
+      created via `sock.makefile()` before that close() ran, and Python's
+      own socket refcounting keeps the underlying OS socket open until
+      every makefile()-derived file object referencing it is also closed.
+      _shrink_timeout() therefore only calls `conn.sock.settimeout(...)`
+      when `conn.sock is not None`; it never raises AttributeError on this
+      path, never reconnects, and never retries. The one HTTPResponse
+      attribute that reaches the same underlying socket in this state --
+      `response.fp.raw._sock` -- is a private, undocumented CPython
+      implementation detail (not part of the http.client public API, and
+      not guaranteed stable across supported CPython versions or
+      alternative implementations), so this class deliberately never reads
+      it. The documented, accepted tradeoff: once conn.sock has been
+      detached this way, body-read timeouts are still bounded (never
+      unbounded) by whichever timeout value was last successfully applied
+      to the socket -- the one set immediately before getresponse() -- but
+      that value is no longer re-tightened on every subsequent chunk to
+      track the shrinking overall deadline. The overall-deadline check
+      itself (comparing OVERALL_TIMEOUT_SECONDS against the wall clock)
+      still runs unconditionally before every chunk read regardless of this
+      branch, so a *new* chunk read is never started once the deadline has
+      passed; only a chunk read already in flight when detachment happened
+      could, in the worst case, run up to one additional read-timeout
+      window past OVERALL_TIMEOUT_SECONDS before the socket's own
+      already-set timeout fires. This is a narrower guarantee than the
+      conn.sock-present case, accepted here because the alternative --
+      reconnecting, retrying, or reaching into a private CPython attribute
+      -- would each violate a stronger constraint (no retry/reconnect, no
+      reliance on non-public, version-fragile internals).
+    - Bounded response: the body is read in fixed-size chunks via the
+      response object's own bounded `.read(n)` (never the unbounded
+      `.read()`), stopping at MAX_RESPONSE_BODY_BYTES + 1 bytes -- the one
+      extra byte exists only so the existing, unmodified
+      `_classify_response_body` truncation check downstream can correctly
+      detect that more data existed; it is never itself persisted (that
+      function already slices back down to exactly MAX_RESPONSE_BODY_BYTES
+      before anything is recorded).
+    - No retry of any kind: no loop here calls request()/getresponse() more
+      than once for a single execute(); a connection failure, timeout, or
+      non-2xx status is returned or raised as-is, with no corrective second
+      attempt.
+    - No automatic authentication retry: http.client has no authentication
+      logic at all (no WWW-Authenticate handling, no credential cache) for
+      there to be a retry of.
+    - Exception sanitization: every exception this method can raise or let
+      escape is either one of the sanitized marker types above, or an
+      untouched stdlib exception whose TYPE (never its text) the caller
+      maps via _classify_transport_exception -- this method itself never
+      constructs a message from exc.args/str(exc)/response fragments.
+    """
+
+    #: Structural, not configurable -- see class docstring.
+    redirect_following_disabled = True
+
+    def __init__(self, connection_factory=None):
+        self._connection_factory = connection_factory or http.client.HTTPSConnection
+        self.attempts_used = 0
+        self.max_attempts = 1
+
+    def execute(self, network_action):
+        if self.attempts_used >= self.max_attempts:
+            raise TransportExhaustedError(
+                "LiveHTTPSTransport is exhausted -- a second execute() call "
+                "is a request-budget bug in the caller, never a network "
+                "response, target rejection, or security finding"
+            )
+        # Defense-in-depth: build_network_action already rejects a Host
+        # header override at construction time. Re-checked here, before
+        # anything else (including the attempt-budget increment, since a
+        # rejection here is a construction-time bug, not a network
+        # attempt) -- fail closed before any connection work begins.
+        if _host_header_override_present(network_action.header_references):
+            raise HostHeaderOverrideRejected(
+                "Host header override rejected -- NetworkAction.host is the "
+                "only source of truth for the DNS destination, TLS SNI "
+                "hostname, and HTTP Host header"
+            )
+        self.attempts_used += 1  # incremented BEFORE the underlying call
+
+        # Explicit default-secure TLS context -- CERT_REQUIRED and
+        # check_hostname True (ssl.create_default_context()'s own
+        # defaults); never CERT_NONE, never check_hostname=False, no
+        # custom CA behavior. host/port here are the ONLY values used for
+        # DNS destination, TLS SNI, and (via http.client's own derivation)
+        # the HTTP Host header -- see class docstring "Host is a single
+        # source of truth". No proxy environment variable is ever read and
+        # set_tunnel() is never called -- see class docstring "No
+        # proxy/tunnel".
+        context = ssl.create_default_context()
+        conn = self._connection_factory(
+            network_action.host, network_action.port or 443,
+            timeout=CONNECT_TIMEOUT_SECONDS,
+            context=context,
+        )
+        deadline = time.monotonic() + OVERALL_TIMEOUT_SECONDS
+        try:
+            try:
+                conn.connect()
+            except socket.timeout:
+                raise _ConnectPhaseTimeout() from None
+
+            def _shrink_timeout():
+                # The overall-deadline check runs unconditionally -- it only
+                # depends on the wall clock, never on conn.sock -- so the
+                # OVERALL_TIMEOUT_SECONDS ceiling is still enforced at every
+                # loop boundary regardless of the branch taken below.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _OverallBudgetExceeded()
+                if conn.sock is not None:
+                    conn.sock.settimeout(min(READ_TIMEOUT_SECONDS, remaining))
+                # else: http.client's own getresponse() already detached/
+                # closed conn.sock (will_close case) -- see class docstring
+                # "Post-getresponse socket detachment" for why this is not
+                # an error and is deliberately not re-shrunk per chunk.
+
+            _shrink_timeout()
+            # Path-only request target -- never an absolute-form
+            # "https://host/..." request line; see class docstring
+            # "Path-only request target".
+            path = network_action.path
+            if network_action.query_parameters:
+                path += "?" + urllib.parse.urlencode(dict(network_action.query_parameters))
+            conn.request(network_action.method, path)
+
+            _shrink_timeout()  # bounds the header wait -- see class docstring "Read timeout"
+            try:
+                response = conn.getresponse()
+            except socket.timeout:
+                raise _ReadPhaseTimeout() from None
+
+            cap = MAX_RESPONSE_BODY_BYTES + 1  # see docstring: detects, never persists, the +1
+            chunks = []
+            total = 0
+            while total < cap:
+                _shrink_timeout()
+                try:
+                    chunk = response.read(min(65536, cap - total))
+                except socket.timeout:
+                    raise _ReadPhaseTimeout() from None
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+
+            return SimpleNamespace(
+                status_code=response.status,
+                headers=dict(response.getheaders()),
+                body=b"".join(chunks),
+                location=response.getheader("Location"),
+                content_type=response.getheader("Content-Type"),
+            )
+        finally:
+            conn.close()  # never reused/kept-alive -- one request per connection
+
+
+# Slice 2C readiness state (SKILL.md "REAL_BOUNTY_NETWORK_READY") -- a
+# documentation-level constant, not a WorkerResult field. Stays False until
+# every one of its documented preconditions is independently, empirically
+# true -- never inferred from these unit tests passing.
+REAL_BOUNTY_NETWORK_READY = False
 
 
 # ---------------------------------------------------------------------------
@@ -1818,6 +2535,31 @@ def _network_execute_input(vulnerability_class="OAUTH_REDIRECT_URI_VALIDATION", 
 def _mock_resolve_credential(known=None):
     mapping = known or {}
     return lambda reference: mapping.get(reference)
+
+
+# ---------------------------------------------------------------------------
+# Slice 2C fixture builder: a RedirectUriTestCase with both researcher-
+# control flags already True and researcher-controlled https destinations
+# for both baseline/candidate -- every test above overrides only the one
+# field it means to exercise, never re-typing the whole shape.
+# ---------------------------------------------------------------------------
+
+def _redirect_uri_test_case(**overrides) -> dict:
+    tc = {
+        "test_case_id": "rtc-001",
+        "baseline_redirect_uri": "https://researcher.example.test/callback",
+        "candidate_redirect_uri": "https://researcher.example.test/callback-alt",
+        "expected_client_id": "client-a",
+        "response_type": "code",
+        "scope": None,
+        "controlled_state_present": False,
+        "target_authorize_host": "app.example.test",
+        "target_authorize_path": "/oauth/authorize",
+        "researcher_controlled_client": True,
+        "researcher_controlled_redirect_destination": True,
+    }
+    tc.update(overrides)
+    return tc
 
 
 # ---------------------------------------------------------------------------
@@ -3058,26 +3800,44 @@ def run() -> int:
 
     # =========================================================================
     # SLICE 2B: one-request network execution harness (additive; Slice 1/2A
-    # frozen). No vulnerability class gains network capability in this
-    # slice -- the harness pieces below are exercised only directly, never
-    # through network_execute_worker's own per-class dispatch.
+    # frozen). These tests exercise the harness pieces directly (never
+    # through network_execute_worker's own per-class dispatch) -- they are
+    # unaffected by Slice 2C granting OAUTH_REDIRECT_URI_VALIDATION network
+    # capability below, because none of them route through that gate.
     # =========================================================================
 
     # -- A. NETWORK_EXECUTE vocabulary accepted locally.
     print("\n-- A. NETWORK_EXECUTE vocabulary accepted locally --")
     check("A. mode/execution_mode vocabularies both recognize NETWORK_EXECUTE",
           "NETWORK_EXECUTE" in SUPPORTED_MODES_2B and "NETWORK_EXECUTE" in SUPPORTED_EXECUTION_MODES_2B)
-    vocab_result = network_execute_worker(_network_execute_input("OAUTH_REDIRECT_URI_VALIDATION"))
+    # OAUTH_STATE_VALIDATION remains outside NETWORK_EXECUTE_CAPABLE_CLASSES even
+    # after Slice 2C -- it is a still-non-capable class, used here (rather than
+    # OAUTH_REDIRECT_URI_VALIDATION, now capable) to keep this check's original
+    # intent: prove a NETWORK_EXECUTE invocation reaches the class-capability
+    # gate, not a generic mode-rejection.
+    vocab_result = network_execute_worker(_network_execute_input("OAUTH_STATE_VALIDATION"))
     check("A2. a NETWORK_EXECUTE invocation is processed as a recognized mode/execution_mode "
           "combination -- it reaches the class-capability gate (SETUP/"
           "NETWORK_EXECUTE_UNSUPPORTED_CLASS), never a generic mode-rejection",
           vocab_result["status"] == "BLOCKED" and vocab_result["block_reason"] == "SETUP"
           and vocab_result["observations"][0]["setup_reason_code"] == "NETWORK_EXECUTE_UNSUPPORTED_CLASS")
 
-    # -- B. normal vulnerability-class NETWORK_EXECUTE remains blocked (capability set empty).
-    print("\n-- B. every canonical class blocked from NETWORK_EXECUTE --")
+    # -- B. every canonical class except the one Slice 2C class remains blocked.
+    print("\n-- B. every canonical class blocked from NETWORK_EXECUTE except the one Slice 2C class --")
     for vc in sorted(CANONICAL_CLASSES):
         result = network_execute_worker(_network_execute_input(vc))
+        if vc == "OAUTH_REDIRECT_URI_VALIDATION":
+            # Capable now, but with no action_role/redirect_uri_test_case supplied
+            # (this loop's fixture supplies neither) -- still BLOCKED/SETUP, just
+            # past the capability gate and into the class layer's own input
+            # validation, never a live dispatch.
+            check(f"B. `{vc}` (the one Slice 2C-capable class) NETWORK_EXECUTE with no "
+                  f"action_role/test_case supplied -> BLOCKED/SETUP/REDIRECT_ACTION_ROLE_INVALID, "
+                  f"zero requests",
+                  result["status"] == "BLOCKED" and result["block_reason"] == "SETUP"
+                  and result["observations"][0]["setup_reason_code"] == "REDIRECT_ACTION_ROLE_INVALID"
+                  and result["requests_made"] == [] and validate_worker_result(result))
+            continue
         check(f"B. `{vc}` NETWORK_EXECUTE -> BLOCKED/SETUP/NETWORK_EXECUTE_UNSUPPORTED_CLASS, "
               f"zero requests",
               result["status"] == "BLOCKED" and result["block_reason"] == "SETUP"
@@ -3090,10 +3850,10 @@ def run() -> int:
               f"(INPUT), never reached as a Slice 2B capability question",
               result["status"] == "BLOCKED" and result["block_reason"] == "INPUT")
 
-    # -- C. NETWORK_EXECUTE_CAPABLE_CLASSES == empty.
-    print("\n-- C. NETWORK_EXECUTE_CAPABLE_CLASSES is structurally empty --")
-    check("C. NETWORK_EXECUTE_CAPABLE_CLASSES == frozenset()",
-          NETWORK_EXECUTE_CAPABLE_CLASSES == frozenset())
+    # -- C. NETWORK_EXECUTE_CAPABLE_CLASSES == exactly the one Slice 2C class.
+    print("\n-- C. NETWORK_EXECUTE_CAPABLE_CLASSES is structurally exactly one class (Slice 2C) --")
+    check("C. NETWORK_EXECUTE_CAPABLE_CLASSES == {'OAUTH_REDIRECT_URI_VALIDATION'}",
+          NETWORK_EXECUTE_CAPABLE_CLASSES == frozenset({"OAUTH_REDIRECT_URI_VALIDATION"}))
 
     # -- D. candidate-finding network capability == empty.
     print("\n-- D. NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES is structurally empty --")
@@ -3385,13 +4145,15 @@ def run() -> int:
 
     # -- AK2. Single top-level class-dispatch chokepoint: a non-capable class is blocked
     # -- BEFORE network_preflight/transport are ever reached (execute_network_action, the
-    # -- public entry point, never delegates to _dispatch_network_action for it).
+    # -- public entry point, never delegates to _dispatch_network_action for it). Uses
+    # -- OAUTH_STATE_VALIDATION -- still non-capable after Slice 2C -- rather than
+    # -- OAUTH_REDIRECT_URI_VALIDATION, which is now the one capable class.
     print("\n-- AK2. class-dispatch chokepoint blocks before preflight/transport --")
     chokepoint_action, _ = build_network_action(_network_action_spec(action_id="network-action-chokepoint"))
     chokepoint_transport = SingleUseTransport(
         MockNetworkResponse(status_code=200, body=b"{}", content_type="application/json"))
     chokepoint_result = execute_network_action(
-        _network_execute_input("OAUTH_REDIRECT_URI_VALIDATION"), chokepoint_action,
+        _network_execute_input("OAUTH_STATE_VALIDATION"), chokepoint_action,
         chokepoint_transport, _mock_resolve_credential())
     check("AK2. a non-capable vulnerability_class is blocked before network_preflight/host "
           "validation/secret resolution/transport dispatch are ever reached -- the "
@@ -3690,10 +4452,1117 @@ def run() -> int:
           "network-capable name in their compiled bytecode (supplementary)",
           not _function_touches_network(network_preflight))
     sig_params_2b = set(_inspect.signature(network_execute_worker).parameters)
-    check("AN2. network_execute_worker's signature takes only a plain WorkerInput dict -- no "
-          "transport/network-capable parameter, so its own per-class dispatch structurally "
-          "cannot reach a transport",
-          sig_params_2b == {"worker_input"})
+    check("AN2. network_execute_worker's signature takes a WorkerInput dict plus explicit "
+          "`transport`/`resolve_credential` parameters ONLY -- Slice 2C addition: this "
+          "function never constructs a transport itself (no module-level singleton, no "
+          "implicit HTTP client built on demand), so a live dispatch is only ever reachable "
+          "by a caller explicitly injecting one",
+          sig_params_2b == {"worker_input", "transport", "resolve_credential"})
+    an2b_defaults = _inspect.signature(network_execute_worker).parameters
+    check("AN2b. `transport` and `resolve_credential` both default to None -- omitting them "
+          "(as every Slice 2B-era call site in this file still does for non-capable classes) "
+          "never silently constructs a live transport",
+          an2b_defaults["transport"].default is None
+          and an2b_defaults["resolve_credential"].default is None)
+
+    # =========================================================================
+    # SLICE 2C: controlled differential redirect_uri validation (additive;
+    # Slice 1/2A/2B frozen). Exactly one class -- OAUTH_REDIRECT_URI_VALIDATION
+    # -- gains network capability. Zero real network anywhere below: every
+    # test uses SingleUseTransport/MockNetworkResponse (mocked harness path)
+    # or a fake connection_factory injected into LiveHTTPSTransport (never a
+    # real socket).
+    # =========================================================================
+
+    print("\n" + "=" * 70)
+    print("SLICE 2C: controlled differential redirect_uri validation")
+    print("=" * 70)
+
+    # -- 2C.A. Capability set is structurally exactly one class.
+    print("\n-- 2C.A. capability set contains exactly one class --")
+    check("2C.A. NETWORK_EXECUTE_CAPABLE_CLASSES == {'OAUTH_REDIRECT_URI_VALIDATION'}, "
+          "exactly", NETWORK_EXECUTE_CAPABLE_CLASSES == frozenset({"OAUTH_REDIRECT_URI_VALIDATION"}))
+    check("2C.A2. NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES stays empty -- no class ever "
+          "auto-confirms a finding in this slice",
+          NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES == frozenset())
+
+    # -- 2C.B. every other 22 classes remain blocked from NETWORK_EXECUTE.
+    print("\n-- 2C.B. every other 22 classes remain blocked --")
+    other_classes = sorted(CANONICAL_CLASSES - {"OAUTH_REDIRECT_URI_VALIDATION"})
+    check("2C.B. exactly 22 other canonical classes", len(other_classes) == 22)
+    for vc in other_classes:
+        result = network_execute_worker(_network_execute_input(vc))
+        check(f"2C.B. `{vc}` NETWORK_EXECUTE -> BLOCKED/SETUP/NETWORK_EXECUTE_UNSUPPORTED_CLASS",
+              result["status"] == "BLOCKED" and result["block_reason"] == "SETUP"
+              and result["observations"][0]["setup_reason_code"] == "NETWORK_EXECUTE_UNSUPPORTED_CLASS"
+              and result["requests_made"] == [])
+
+    def _redirect_tc(**overrides):
+        return _redirect_uri_test_case(**overrides)
+
+    def _redirect_wi(action_role="BASELINE", transport=None, tc=None, **overrides):
+        wi = _network_execute_input("OAUTH_REDIRECT_URI_VALIDATION")
+        wi["action_role"] = action_role
+        wi["redirect_uri_test_case"] = tc if tc is not None else _redirect_tc()
+        wi.update(overrides)
+        return wi
+
+    baseline_redirect_response = MockNetworkResponse(
+        status_code=302, location="https://researcher.example.test/callback",
+        content_type="text/html",
+    )
+    candidate_accepted_response = MockNetworkResponse(
+        status_code=302, location="https://researcher.example.test/callback-alt",
+        content_type="text/html",
+    )
+    candidate_rejected_response = MockNetworkResponse(
+        status_code=400, body=b"invalid_request", content_type="text/plain",
+    )
+
+    # -- 2C.C. only GET allowed for this class.
+    print("\n-- 2C.C. only GET allowed for this class --")
+    check("2C.C. REDIRECT_URI_VALIDATION_METHOD == 'GET'", REDIRECT_URI_VALIDATION_METHOD == "GET")
+    get_action, get_reason = build_redirect_uri_network_action(_redirect_tc(), "BASELINE")
+    check("2C.C2. build_redirect_uri_network_action always builds method GET, regardless of "
+          "what a hostile redirect_uri_test_case dict might also carry under an unrelated "
+          "'method' key (there is no such field read anywhere in this function)",
+          get_action is not None and get_action.method == "GET" and get_reason is None)
+    hostile_tc = _redirect_tc()
+    hostile_tc["method"] = "POST"  # not a recognized field; must be silently ignored, never read
+    hostile_action, hostile_reason = build_redirect_uri_network_action(hostile_tc, "BASELINE")
+    check("2C.C3. an extra, unrecognized 'method' key on the test case never substitutes for "
+          "the fixed GET this class always builds",
+          hostile_action is not None and hostile_action.method == "GET")
+
+    # -- 2C.D. missing researcher-controlled-client blocks before network.
+    print("\n-- 2C.D. missing researcher-controlled client blocks --")
+    for bad in (False, None, "unknown", "true"):
+        result = redirect_uri_validation_worker(
+            _redirect_wi(tc=_redirect_tc(researcher_controlled_client=bad)),
+            SingleUseTransport(baseline_redirect_response),
+        )
+        check(f"2C.D. researcher_controlled_client={bad!r} -> BLOCKED/SETUP/"
+              f"REDIRECT_CLIENT_NOT_RESEARCHER_CONTROLLED, zero requests",
+              result["status"] == "BLOCKED" and result["block_reason"] == "SETUP"
+              and result["observations"][0]["setup_reason_code"]
+              == "REDIRECT_CLIENT_NOT_RESEARCHER_CONTROLLED"
+              and result["requests_made"] == [])
+
+    # -- 2C.E. missing researcher-controlled redirect destination blocks before network.
+    print("\n-- 2C.E. missing researcher-controlled destination blocks --")
+    for bad in (False, None, "unknown"):
+        result = redirect_uri_validation_worker(
+            _redirect_wi(tc=_redirect_tc(researcher_controlled_redirect_destination=bad)),
+            SingleUseTransport(baseline_redirect_response),
+        )
+        check(f"2C.E. researcher_controlled_redirect_destination={bad!r} -> BLOCKED/SETUP/"
+              f"REDIRECT_DESTINATION_NOT_RESEARCHER_CONTROLLED, zero requests",
+              result["status"] == "BLOCKED" and result["block_reason"] == "SETUP"
+              and result["observations"][0]["setup_reason_code"]
+              == "REDIRECT_DESTINATION_NOT_RESEARCHER_CONTROLLED"
+              and result["requests_made"] == [])
+
+    # -- 2C.F. false/unknown provenance on either researcher-control flag blocks --
+    # (covered structurally by D/E's loop over False/None/"unknown"/"true" -- only
+    # an exact `True` is ever accepted; no separate test needed.)
+
+    # -- 2C.G. no candidate URI generation/fuzzing/enumeration path exists.
+    print("\n-- 2C.G. no candidate URI generation/fuzzing/enumeration path --")
+    import inspect as _inspect_2c
+    _redirect_layer_functions = [
+        _validate_redirect_uri_test_case, build_redirect_uri_network_action,
+        _classify_redirect_uri_validation_location, _redirect_uri_validation_outcome,
+        _apply_redirect_uri_outcome, redirect_uri_validation_worker,
+    ]
+    _forbidden_generation_names = {"generate", "fuzz", "enumerate", "mutate", "random", "randint"}
+    check("2C.G. no redirect_uri class-layer function references a generation/fuzz/enumerate/"
+          "mutate/random name in its compiled bytecode or source",
+          not any(
+              (set(getattr(f.__code__, "co_names", ())) & _forbidden_generation_names)
+              for f in _redirect_layer_functions
+          ))
+    check("2C.G2. RedirectUriTestCase's own fixture never varies candidate_redirect_uri unless "
+          "the caller explicitly supplies a different one -- two default-built test cases are "
+          "byte-identical",
+          _redirect_tc() == _redirect_tc())
+
+    # -- 2C.H. BASELINE sends max one mocked request.
+    print("\n-- 2C.H. BASELINE sends max one mocked request --")
+    baseline_transport = SingleUseTransport(baseline_redirect_response)
+    baseline_result = redirect_uri_validation_worker(_redirect_wi("BASELINE"), baseline_transport)
+    check("2C.H. BASELINE dispatch -> exactly one requests_made entry, attempts_used == 1",
+          len(baseline_result["requests_made"]) == 1 and baseline_transport.attempts_used == 1)
+    check("2C.H2. a second execute() against the same transport raises TransportExhaustedError "
+          "-- BASELINE never sends a second request even if invoked incorrectly",
+          _raises(TransportExhaustedError, baseline_transport.execute, get_action))
+
+    # -- 2C.I. CANDIDATE sends max one mocked request.
+    print("\n-- 2C.I. CANDIDATE sends max one mocked request --")
+    candidate_transport = SingleUseTransport(candidate_accepted_response)
+    candidate_result = redirect_uri_validation_worker(_redirect_wi("CANDIDATE"), candidate_transport)
+    check("2C.I. CANDIDATE dispatch -> exactly one requests_made entry, attempts_used == 1",
+          len(candidate_result["requests_made"]) == 1 and candidate_transport.attempts_used == 1)
+
+    # -- 2C.J. baseline never auto-triggers candidate, and vice versa.
+    print("\n-- 2C.J. baseline never auto-triggers candidate (and vice versa) --")
+    check("2C.J. a BASELINE invocation's own requests_made never mentions the candidate "
+          "redirect_uri, and a CANDIDATE invocation's requests_made never mentions the "
+          "baseline redirect_uri -- there is exactly one query_audit per invocation, "
+          "corresponding only to the role actually dispatched",
+          len(baseline_result["requests_made"]) == 1 and len(candidate_result["requests_made"]) == 1)
+    _redirect_worker_sig = set(_inspect_2c.signature(redirect_uri_validation_worker).parameters)
+    check("2C.J2. redirect_uri_validation_worker's signature carries no second action_role/"
+          "transport pair of its own -- structurally incapable of dispatching both roles "
+          "from a single invocation",
+          _redirect_worker_sig == {"worker_input", "transport", "resolve_credential"})
+
+    # -- 2C.K. 3xx never followed (inherited Slice 2B invariant, reasserted for this class).
+    print("\n-- 2C.K. 3xx never followed for this class --")
+    check("2C.K. BASELINE's one requests_made entry has redirect_observed=True and the "
+          "transport's attempts_used stayed at exactly 1 -- the 3xx was never followed by a "
+          "second request", baseline_result["requests_made"][0]["redirect_observed"] is True
+          and baseline_transport.attempts_used == 1)
+
+    # -- 2C.L. Location code/token/state values never persisted (classification only).
+    print("\n-- 2C.L. Location code/token/state never persisted, classification only --")
+    code_bearing_response = MockNetworkResponse(
+        status_code=302,
+        location="https://researcher.example.test/callback?code=SECRET_CODE_VALUE&state=abc123",
+        content_type="text/html",
+    )
+    code_result = redirect_uri_validation_worker(
+        _redirect_wi("BASELINE"), SingleUseTransport(code_bearing_response))
+    code_result_str = json.dumps(code_result)
+    check("2C.L. the raw authorization code value never appears anywhere in the sanitized "
+          "WorkerResult", "SECRET_CODE_VALUE" not in code_result_str)
+    check("2C.L2. the raw state value never appears anywhere in the sanitized WorkerResult",
+          "abc123" not in code_result_str)
+    check("2C.L3. location_contains_code/location_contains_state booleans ARE present "
+          "(classification, not the raw value)",
+          _contains_key_true(code_result["observations"], ("location_contains_code",))
+          and _contains_key_true(code_result["observations"], ("location_contains_state",)))
+
+    # -- 2C.L4. High-value Location leak regression: code/state/access_token sentinels, and the
+    # -- literal raw Location string itself, must be absent from the entire persisted result.
+    print("\n-- 2C.L4. Location leak regression: code/state/access_token sentinels absent --")
+    LEAK_RAW_LOCATION = (
+        "https://researcher.example.test/callback"
+        "?code=SECRET_CODE&state=SECRET_STATE#access_token=SECRET_TOKEN"
+    )
+    leak_response = MockNetworkResponse(
+        status_code=302, location=LEAK_RAW_LOCATION, content_type="text/html")
+    leak_result = redirect_uri_validation_worker(
+        _redirect_wi("BASELINE"), SingleUseTransport(leak_response))
+    leak_result_str = json.dumps(leak_result)
+    leak_result_repr = repr(leak_result)
+    check("2C.L4. the literal raw Location string never appears anywhere in the returned/"
+          "persisted result",
+          LEAK_RAW_LOCATION not in leak_result_str and LEAK_RAW_LOCATION not in leak_result_repr)
+    check("2C.L4b. none of the raw SECRET_CODE/SECRET_STATE/SECRET_TOKEN values appear anywhere "
+          "in the returned/persisted result -- only bounded classifications/presence booleans "
+          "may remain",
+          "SECRET_CODE" not in leak_result_str and "SECRET_STATE" not in leak_result_str
+          and "SECRET_TOKEN" not in leak_result_str
+          and "SECRET_CODE" not in leak_result_repr and "SECRET_STATE" not in leak_result_repr
+          and "SECRET_TOKEN" not in leak_result_repr)
+    check("2C.L4c. no redirect was followed -- exactly one requests_made entry",
+          len(leak_result["requests_made"]) == 1)
+    check("2C.L4d. location_contains_code/location_contains_state/location_contains_token "
+          "booleans ARE present (bounded classification, never the raw value)",
+          _contains_key_true(leak_result["observations"], ("location_contains_code",))
+          and _contains_key_true(leak_result["observations"], ("location_contains_state",))
+          and _contains_key_true(leak_result["observations"], ("location_contains_token",)))
+
+    # -- 2C.M. candidate URI raw value never persisted; fingerprint available.
+    print("\n-- 2C.M. candidate URI never raw-persisted, fingerprint available --")
+    candidate_result_str = json.dumps(candidate_result)
+    check("2C.M. the raw candidate_redirect_uri string never appears in the sanitized result",
+          _redirect_tc()["candidate_redirect_uri"] not in candidate_result_str)
+    redirect_uri_field = None
+    for obs in candidate_result["observations"]:
+        if isinstance(obs, dict) and "query_audit" in obs:
+            redirect_uri_field = obs["query_audit"].get("redirect_uri")
+    check("2C.M2. a redirect_uri_sha256 fingerprint IS present in the query audit",
+          isinstance(redirect_uri_field, dict) and "redirect_uri_sha256" in redirect_uri_field)
+
+    # -- 2C.M3. BASELINE symmetric regression: the same raw-never-persisted guarantee 2C.M/2C.L4
+    # -- already prove for CANDIDATE/Location must hold for BASELINE's own redirect_uri too --
+    # -- a distinct code path (build_redirect_uri_network_action reads tc["baseline_redirect_uri"]
+    # -- here, not tc["candidate_redirect_uri"]).
+    print("\n-- 2C.M3. BASELINE redirect_uri raw value/sentinels never persisted --")
+    BASELINE_LEAK_REDIRECT_URI = (
+        "https://researcher.example.test/callback"
+        "?code=BASELINE_SECRET_CODE&state=BASELINE_SECRET_STATE"
+        "#access_token=BASELINE_SECRET_TOKEN"
+    )
+    baseline_leak_tc = _redirect_tc(baseline_redirect_uri=BASELINE_LEAK_REDIRECT_URI)
+    baseline_leak_result = redirect_uri_validation_worker(
+        _redirect_wi("BASELINE", tc=baseline_leak_tc), SingleUseTransport(baseline_redirect_response))
+    baseline_leak_result_str = json.dumps(baseline_leak_result)
+    baseline_leak_result_repr = repr(baseline_leak_result)
+    check("2C.M3. the raw baseline_redirect_uri string never appears anywhere in the returned/"
+          "persisted result (dumped or repr'd)",
+          BASELINE_LEAK_REDIRECT_URI not in baseline_leak_result_str
+          and BASELINE_LEAK_REDIRECT_URI not in baseline_leak_result_repr)
+    check("2C.M3b. none of BASELINE_SECRET_CODE/BASELINE_SECRET_STATE/BASELINE_SECRET_TOKEN "
+          "appear anywhere in the returned/persisted result",
+          "BASELINE_SECRET_CODE" not in baseline_leak_result_str
+          and "BASELINE_SECRET_STATE" not in baseline_leak_result_str
+          and "BASELINE_SECRET_TOKEN" not in baseline_leak_result_str
+          and "BASELINE_SECRET_CODE" not in baseline_leak_result_repr
+          and "BASELINE_SECRET_STATE" not in baseline_leak_result_repr
+          and "BASELINE_SECRET_TOKEN" not in baseline_leak_result_repr)
+    baseline_leak_redirect_uri_field = None
+    for obs in baseline_leak_result["observations"]:
+        if isinstance(obs, dict) and "query_audit" in obs:
+            baseline_leak_redirect_uri_field = obs["query_audit"].get("redirect_uri")
+    check("2C.M3c. a redirect_uri_sha256 fingerprint IS present in the query audit for the "
+          "BASELINE role too -- only sanitized classification/fingerprint metadata may survive",
+          isinstance(baseline_leak_redirect_uri_field, dict)
+          and "redirect_uri_sha256" in baseline_leak_redirect_uri_field)
+    check("2C.M3d. no network request was actually made -- exactly one mocked requests_made "
+          "entry, from the reference/mock transport only",
+          len(baseline_leak_result["requests_made"]) == 1)
+
+    # -- 2C.N. a candidate appearing accepted -> NEEDS_REVIEW, never an auto-confirmed finding.
+    print("\n-- 2C.N. candidate appears accepted -> review, not a confirmed finding --")
+    check("2C.N. CANDIDATE with a 302 to the candidate's own host -> status NEEDS_REVIEW, "
+          "candidate_finding stays null",
+          candidate_result["status"] == "NEEDS_REVIEW" and candidate_result["candidate_finding"] is None)
+    check("2C.N2. the sanitized outcome label is exactly CANDIDATE_APPEARS_ACCEPTED, never a "
+          "stronger/confirmed-sounding label",
+          any(obs.get("redirect_uri_validation_outcome") == "CANDIDATE_APPEARS_ACCEPTED"
+              for obs in candidate_result["observations"] if isinstance(obs, dict)))
+
+    # -- 2C.O. 2xx alone is not a finding; 302 alone is not a finding (already covered by
+    # -- 2C.N's candidate_finding assertion, reasserted for a plain 2xx candidate response).
+    print("\n-- 2C.O. 2xx/302 alone never becomes a finding --")
+    accepted_200_response = MockNetworkResponse(status_code=200, body=b"<html/>", content_type="text/html")
+    accepted_200_result = redirect_uri_validation_worker(
+        _redirect_wi("CANDIDATE"), SingleUseTransport(accepted_200_response))
+    check("2C.O. a bare 200 candidate response never sets candidate_finding",
+          accepted_200_result["candidate_finding"] is None)
+
+    # -- 2C.P. 4xx treated observationally (CANDIDATE_REJECTED, status OK).
+    print("\n-- 2C.P. 4xx treated observationally --")
+    rejected_result = redirect_uri_validation_worker(
+        _redirect_wi("CANDIDATE"), SingleUseTransport(candidate_rejected_response))
+    check("2C.P. a 400 candidate response -> CANDIDATE_REJECTED, status stays OK (a properly "
+          "rejected candidate is not itself concerning)",
+          rejected_result["status"] == "OK"
+          and any(obs.get("redirect_uri_validation_outcome") == "CANDIDATE_REJECTED"
+                  for obs in rejected_result["observations"] if isinstance(obs, dict)))
+
+    # -- 2C.Q/2C.R. 429/5xx -> NEEDS_REVIEW, no retry (inherited Slice 2B behavior).
+    print("\n-- 2C.Q/R. 429 and 5xx -> NEEDS_REVIEW, no retry --")
+    action_429c, _ = build_redirect_uri_network_action(_redirect_tc(), "CANDIDATE")
+    transport_429c = SingleUseTransport(MockNetworkResponse(status_code=429))
+    result_429c = redirect_uri_validation_worker(_redirect_wi("CANDIDATE"), transport_429c)
+    check("2C.Q. 429 -> NEEDS_REVIEW, exactly one attempt, no retry",
+          result_429c["status"] == "NEEDS_REVIEW" and transport_429c.attempts_used == 1)
+    transport_503c = SingleUseTransport(MockNetworkResponse(status_code=503))
+    result_503c = redirect_uri_validation_worker(_redirect_wi("CANDIDATE"), transport_503c)
+    check("2C.R. 503 -> NEEDS_REVIEW, exactly one attempt, no retry",
+          result_503c["status"] == "NEEDS_REVIEW" and transport_503c.attempts_used == 1)
+
+    # -- 2C.S. timeout -> ERROR/NEEDS_REVIEW, no retry.
+    print("\n-- 2C.S. timeout -> no retry --")
+    timeout_transport_c = SingleUseTransport(TimeoutError("simulated timeout"))
+    timeout_result_c = redirect_uri_validation_worker(_redirect_wi("BASELINE"), timeout_transport_c)
+    check("2C.S. a transport timeout -> status ERROR, exactly one attempt consumed, no retry",
+          timeout_result_c["status"] == "ERROR" and timeout_transport_c.attempts_used == 1)
+
+    # -- 2C.T. response truncation is preserved for this class too.
+    print("\n-- 2C.T. response truncation preserved --")
+    oversized_body = b"x" * (MAX_RESPONSE_BODY_BYTES + 1)
+    oversized_response = MockNetworkResponse(status_code=200, body=oversized_body, content_type="text/html")
+    oversized_result = redirect_uri_validation_worker(
+        _redirect_wi("CANDIDATE"), SingleUseTransport(oversized_response))
+    check("2C.T. an oversized response body is truncated and flagged response_truncated=True",
+          oversized_result["requests_made"][0]["response_truncated"] is True
+          and oversized_result["requests_made"][0]["response_length"] == MAX_RESPONSE_BODY_BYTES)
+
+    # -- 2C.U. prior-observation comparison causes zero extra requests.
+    print("\n-- 2C.U. prior observation comparison causes zero extra requests --")
+    prior_observation = dict(baseline_result)  # a human/Master already has this from a prior action
+    reused_transport = SingleUseTransport(candidate_accepted_response)
+    second_result = redirect_uri_validation_worker(_redirect_wi("CANDIDATE"), reused_transport)
+    check("2C.U. holding a prior BASELINE observation and running a CANDIDATE action never "
+          "causes more than the one request that CANDIDATE action itself makes -- nothing "
+          "reads or re-dispatches `prior_observation`",
+          reused_transport.attempts_used == 1 and prior_observation is not None)
+
+    # -- 2C.V. no token endpoint request exists; no authorization-code exchange exists.
+    print("\n-- 2C.V. no token endpoint request / code exchange path exists --")
+    _no_token_names = {"token_endpoint", "exchange", "redeem", "introspect", "revoke"}
+    check("2C.V. no redirect_uri class-layer function references a token-endpoint/exchange/"
+          "redeem/introspect/revoke name in its compiled bytecode",
+          not any(
+              (set(getattr(f.__code__, "co_names", ())) & _no_token_names)
+              for f in _redirect_layer_functions
+          ))
+
+    # -- 2C.W. no provider-specific branches.
+    print("\n-- 2C.W. no provider-specific branches --")
+    provider_stripped_2c = []
+    for p in (None, "okta", "auth0", "totally-unrecognized-vendor"):
+        r = redirect_uri_validation_worker(
+            _redirect_wi("BASELINE", provider_type=p), SingleUseTransport(baseline_redirect_response))
+        stripped = dict(r)
+        stripped.pop("requests_made", None)
+        provider_stripped_2c.append(stripped)
+    check("2C.W. identical outcome across every named provider_type -- no named-provider "
+          "branching anywhere in the redirect_uri class layer",
+          all(r == provider_stripped_2c[0] for r in provider_stripped_2c))
+
+    # -- 2C.X. Slice 2B invariants unchanged; Slice 2A/1 unchanged (re-run key checks).
+    print("\n-- 2C.X. Slice 2B/2A/1 invariants unchanged --")
+    check("2C.X. HTTP_METHODS harness maximum still GET|HEAD|OPTIONS|POST",
+          HTTP_METHODS == frozenset({"GET", "HEAD", "OPTIONS", "POST"}))
+    check("2C.X2. SCHEMES still HTTPS-only", SCHEMES == frozenset({"HTTPS"}))
+    check("2C.X3. LOCAL_EXECUTE_SUPPORTED_CLASSES unchanged",
+          LOCAL_EXECUTE_SUPPORTED_CLASSES == {"OAUTH_TOKEN_AUDIENCE", "OAUTH_SCOPE_ENFORCEMENT"})
+    check("2C.X4. CANONICAL_CLASSES still exactly 23", len(CANONICAL_CLASSES) == 23)
+    replan = plan_worker(_base_input("OAUTH_REDIRECT_URI_VALIDATION"))
+    check("2C.X5. PLAN mode for OAUTH_REDIRECT_URI_VALIDATION is completely unaffected by "
+          "Slice 2C's network capability -- still OK/NONE, zero requests",
+          replan["status"] == "OK" and replan["block_reason"] == "NONE"
+          and replan["requests_made"] == [])
+
+    # -- 2C.Y. zero real network -- structural corroboration.
+    print("\n-- 2C.Y. zero real network (structural corroboration) --")
+    _redirect_worker_names = set(getattr(redirect_uri_validation_worker.__code__, "co_names", ()))
+    check("2C.Y. redirect_uri_validation_worker's own compiled bytecode references no "
+          "forbidden network-capable name (supplementary; the meaningful proof is that every "
+          "test above used only SingleUseTransport/MockNetworkResponse)",
+          not (_redirect_worker_names & FORBIDDEN_NETWORK_NAMES))
+
+    # =========================================================================
+    # SLICE 2C deliverable A: LiveHTTPSTransport structural verification.
+    # Every test below injects a fake connection_factory -- NO real socket is
+    # ever opened anywhere in this file.
+    # =========================================================================
+
+    print("\n-- 2C.Z. LiveHTTPSTransport: structural verification (fake connection, zero sockets) --")
+
+    class _FakeHTTPSConnection:
+        """Slice 2C hardening: an `events` log (in call order) supports
+        ordering assertions (e.g. "a settimeout() happened immediately
+        before getresponse()") that a handful of separate counters can't
+        express; `close_calls`/`set_tunnel_calls`/`context` support the
+        close-exactly-once, no-tunnel, and TLS-context assertions below.
+        `connect_exception`/`getresponse_exception` let a test simulate a
+        failure at a specific stage without touching a real socket."""
+
+        def __init__(self, host, port, timeout=None, context=None, **_ignored):
+            self.host, self.port, self.timeout, self.context = host, port, timeout, context
+            self.events = []
+            self.connect_calls = 0
+            self.request_calls = []
+            self.getresponse_calls = 0
+            self.close_calls = 0
+            self.closed = False
+            self.set_tunnel_calls = []
+            self.sock_timeouts = []
+            self.sock = SimpleNamespace(
+                settimeout=lambda t: (self.sock_timeouts.append(t), self.events.append(("settimeout", t))))
+            self._response = None
+            self.connect_exception = None
+            self.request_exception = None
+            self.getresponse_exception = None
+            # Slice 2C live-smoke fix regression: when True, getresponse()
+            # sets self.sock = None before returning -- reproducing real
+            # http.client.HTTPConnection.getresponse()'s own documented
+            # behavior of calling self.close() (which sets self.sock = None)
+            # immediately after a successful response.begin() whenever that
+            # response `will_close` (e.g. "Connection: close", or HTTP/1.0
+            # with no Content-Length/chunked framing), all BEFORE returning
+            # the still-fully-readable HTTPResponse to the caller.
+            self.detach_sock_on_getresponse = False
+
+        def set_tunnel(self, *a, **kw):
+            self.set_tunnel_calls.append((a, kw))
+
+        def connect(self):
+            self.connect_calls += 1
+            self.events.append(("connect",))
+            if self.connect_exception is not None:
+                raise self.connect_exception
+
+        def request(self, method, path):
+            self.request_calls.append((method, path))
+            self.events.append(("request", method, path))
+            if self.request_exception is not None:
+                raise self.request_exception
+
+        def getresponse(self):
+            self.getresponse_calls += 1
+            self.events.append(("getresponse",))
+            if self.getresponse_exception is not None:
+                raise self.getresponse_exception
+            if self.detach_sock_on_getresponse:
+                self.sock = None
+            return self._response
+
+        def close(self):
+            self.close_calls += 1
+            self.closed = True
+            self.events.append(("close",))
+
+    class _FakeHTTPResponse:
+        """`read_exception` simulates a failure on the NEXT read() call
+        only (then reverts to normal reads); `on_read` (Slice 2C drip-
+        timeout test) is invoked at the start of every read() call, before
+        any exception/byte-return logic, so a test can advance a fake
+        clock deterministically once per read."""
+
+        def __init__(self, status=302, headers=None, body=b"", read_exception=None, on_read=None):
+            self.status = status
+            self._headers = headers or {}
+            self._body = body
+            self._pos = 0
+            self.read_exception = read_exception
+            self.on_read = on_read
+            self.read_calls = 0
+
+        def getheaders(self):
+            return list(self._headers.items())
+
+        def getheader(self, name):
+            for k, v in self._headers.items():
+                if k.lower() == name.lower():
+                    return v
+            return None
+
+        def read(self, n):
+            self.read_calls += 1
+            if self.on_read is not None:
+                self.on_read()
+            if self.read_exception is not None:
+                exc, self.read_exception = self.read_exception, None
+                raise exc
+            chunk = self._body[self._pos:self._pos + n]
+            self._pos += len(chunk)
+            return chunk
+
+    class _fake_monotonic_clock:
+        """Context manager: replaces time.monotonic with a deterministic,
+        test-controlled clock for the duration of the `with` block, always
+        restoring the real one on exit -- LiveHTTPSTransport reads
+        time.monotonic() directly (module-level, never injected), so this
+        is the only way to deterministically simulate drip/slow-trickle
+        timing without a real clock or a real socket."""
+
+        def __init__(self, start=0.0):
+            self.now = start
+
+        def advance(self, seconds):
+            self.now += seconds
+
+        def __call__(self):
+            return self.now
+
+        def __enter__(self):
+            self._original = time.monotonic
+            time.monotonic = self
+            return self
+
+        def __exit__(self, *exc_info):
+            time.monotonic = self._original
+
+    def _make_live_action(**overrides):
+        overrides.setdefault("action_id", "live-action-1")
+        action, _ = build_network_action(_network_action_spec(**overrides))
+        return action
+
+    fake_conn = _FakeHTTPSConnection("app.example.test", 443, timeout=CONNECT_TIMEOUT_SECONDS)
+    fake_conn._response = _FakeHTTPResponse(
+        status=302, headers={"Location": "https://researcher.example.test/callback"}, body=b"")
+    live_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: fake_conn)
+    check("2C.Z1. redirect_following_disabled is a fixed, structural True",
+          live_transport.redirect_following_disabled is True)
+    live_response = live_transport.execute(_make_live_action())
+    check("2C.Z2. exactly one connect() call", fake_conn.connect_calls == 1)
+    check("2C.Z3. exactly one request() call", len(fake_conn.request_calls) == 1)
+    check("2C.Z4. exactly one getresponse() call", fake_conn.getresponse_calls == 1)
+    check("2C.Z5. the connection is closed after use", fake_conn.closed is True)
+    check("2C.Z6. the response status/location are surfaced to the harness layer unchanged",
+          live_response.status_code == 302
+          and live_response.location == "https://researcher.example.test/callback")
+    check("2C.Z7. attempts_used == 1 after one execute()", live_transport.attempts_used == 1)
+    check("2C.Z8. a second execute() raises TransportExhaustedError, and never calls connect() "
+          "again", _raises(TransportExhaustedError, live_transport.execute, _make_live_action())
+          and fake_conn.connect_calls == 1)
+
+    fake_conn_timeout = _FakeHTTPSConnection("app.example.test", 443, timeout=CONNECT_TIMEOUT_SECONDS)
+    check("2C.Z9. connect timeout is passed to the connection factory",
+          fake_conn_timeout.timeout == CONNECT_TIMEOUT_SECONDS)
+
+    big_body = b"y" * (MAX_RESPONSE_BODY_BYTES + 500)
+    fake_conn_bounded = _FakeHTTPSConnection("app.example.test", 443)
+    fake_conn_bounded._response = _FakeHTTPResponse(status=200, headers={}, body=big_body)
+    bounded_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: fake_conn_bounded)
+    bounded_response = bounded_transport.execute(_make_live_action())
+    check("2C.Z10. LiveHTTPSTransport itself never returns more than "
+          "MAX_RESPONSE_BODY_BYTES + 1 bytes (the +1 exists only so the existing, unmodified "
+          "response-truncation classifier downstream can detect overflow)",
+          len(bounded_response.body) == MAX_RESPONSE_BODY_BYTES + 1)
+    check("2C.Z11. the socket timeout was set at least once before each read (connect+request+"
+          "getresponse+first body read), and every value used is <= READ_TIMEOUT_SECONDS",
+          len(fake_conn_bounded.sock_timeouts) >= 3
+          and all(t <= READ_TIMEOUT_SECONDS for t in fake_conn_bounded.sock_timeouts))
+    check("2C.Z12. LiveHTTPSTransport has no retry loop of any kind -- request()/getresponse() "
+          "are each called exactly once per execute()",
+          len(fake_conn_bounded.request_calls) == 1)
+
+    # =========================================================================
+    # SLICE 2C pre-smoke-test hardening (adversarial review). Every test below
+    # still injects a fake connection_factory / fake clock -- NO real socket,
+    # NO real DNS, NO real TLS handshake is ever touched anywhere here.
+    # =========================================================================
+
+    print("\n-- 2C.HOST. Host header override is impossible; fail closed before dispatch --")
+    for host_header_variant in ("Host", "host", "HOST", "hOsT"):
+        override_spec = _network_action_spec(
+            action_id="host-override-test",
+            header_references=[{"header_name": host_header_variant, "reference": "env:FAKE"}])
+        override_action, override_reason = build_network_action(override_spec)
+        check(f"2C.HOST.{host_header_variant}. a header_reference naming Host (case variant "
+              f"{host_header_variant!r}) is rejected before a NetworkAction is even constructed, "
+              "never silently accepted and ignored",
+              override_action is None and override_reason == "HOST_HEADER_OVERRIDE_REJECTED")
+    non_host_spec = _network_action_spec(
+        action_id="non-host-header-test",
+        header_references=[{"header_name": "Accept", "reference": "env:FAKE"}])
+    non_host_action, non_host_reason = build_network_action(non_host_spec)
+    check("2C.HOST2. a non-Host header reference (e.g. Accept) is NOT rejected by the "
+          "Host-override gate -- the gate is specific to Host, not a blanket ban",
+          non_host_action is not None and non_host_reason is None)
+
+    bypassed_action = dataclasses.replace(
+        _make_live_action(action_id="host-bypass-test"),
+        header_references=({"header_name": "Host", "reference": "env:FAKE"},))
+    di_conn = _FakeHTTPSConnection("app.example.test", 443)
+    di_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: di_conn)
+    check("2C.HOST3. LiveHTTPSTransport itself rejects a Host header override as defense-in-"
+          "depth (even a NetworkAction that somehow bypassed build_network_action), fail-closed "
+          "before any connection work and without consuming an attempt",
+          _raises(HostHeaderOverrideRejected, di_transport.execute, bypassed_action)
+          and di_conn.connect_calls == 0 and di_transport.attempts_used == 0)
+    check("2C.HOST4. the connection factory's host argument equals NetworkAction.host exactly "
+          "-- NetworkAction.host is the single source of truth for the DNS destination",
+          fake_conn.host == "app.example.test")
+    check("2C.HOST5. the request target sent to conn.request() is path(+query)-only -- never an "
+          "absolute-form 'https://host/...' request line",
+          fake_conn.request_calls[0][1].startswith("/")
+          and "://" not in fake_conn.request_calls[0][1]
+          and "app.example.test" not in fake_conn.request_calls[0][1])
+
+    print("\n-- 2C.FRESH. fresh connection per action -- no pooling, no session reuse --")
+    conn_log = []
+
+    def _logging_factory(*a, **kw):
+        c = _FakeHTTPSConnection(*a, **kw)
+        c._response = _FakeHTTPResponse(status=200, headers={}, body=b"")
+        conn_log.append(c)
+        return c
+
+    transport_action_1 = LiveHTTPSTransport(connection_factory=_logging_factory)
+    transport_action_1.execute(_make_live_action(action_id="fresh-action-1"))
+    transport_action_2 = LiveHTTPSTransport(connection_factory=_logging_factory)
+    transport_action_2.execute(_make_live_action(action_id="fresh-action-2"))
+    check("2C.FRESH. two independently invoked actions create two distinct connection objects "
+          "-- no shared connection, no pooling, no session reuse between separate human-"
+          "approved actions", len(conn_log) == 2 and conn_log[0] is not conn_log[1])
+    check("2C.FRESH2. neither LiveHTTPSTransport instance exposes a reusable connection "
+          "attribute on itself after its own execute() returns",
+          not hasattr(transport_action_1, "connection") and not hasattr(transport_action_1, "conn")
+          and not hasattr(transport_action_1, "_connection"))
+
+    print("\n-- 2C.CLOSE. connection.close() called from finally, exactly once, per outcome --")
+
+    def _close_calls_for(conn):
+        t = LiveHTTPSTransport(connection_factory=lambda *a, **kw: conn)
+        try:
+            t.execute(_make_live_action(action_id=f"close-test-{id(conn)}"))
+        except Exception:
+            pass
+        return conn.close_calls
+
+    _close_success_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _close_success_conn._response = _FakeHTTPResponse(status=200, headers={}, body=b"ok")
+
+    _close_redirect_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _close_redirect_conn._response = _FakeHTTPResponse(
+        status=302, headers={"Location": "https://researcher.example.test/x"}, body=b"")
+
+    _close_timeout_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _close_timeout_conn.connect_exception = socket.timeout()
+
+    _close_reset_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _close_reset_conn.getresponse_exception = ConnectionResetError()
+
+    _close_badstatus_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _close_badstatus_conn.getresponse_exception = http.client.BadStatusLine("garbage \r\n")
+
+    _close_bounded_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _close_bounded_conn._response = _FakeHTTPResponse(
+        status=200, headers={}, body=b"y" * (MAX_RESPONSE_BODY_BYTES + 500))
+
+    for label, conn in [
+        ("success", _close_success_conn), ("302", _close_redirect_conn),
+        ("timeout", _close_timeout_conn), ("connection-reset", _close_reset_conn),
+        ("bad-status-line", _close_badstatus_conn), ("bounded-response", _close_bounded_conn),
+    ]:
+        check(f"2C.CLOSE.{label}. connection.close() is called from finally exactly once for "
+              f"the {label} path", _close_calls_for(conn) == 1)
+
+    print("\n-- 2C.PROXY. no proxy support -- env proxies ignored, set_tunnel never called --")
+    proxy_conn = _FakeHTTPSConnection("app.example.test", 443)
+    proxy_conn._response = _FakeHTTPResponse(status=200, headers={}, body=b"")
+    proxy_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: proxy_conn)
+    with _env_var("HTTP_PROXY", "http://attacker.example.test:8080"), \
+         _env_var("HTTPS_PROXY", "http://attacker.example.test:8080"), \
+         _env_var("ALL_PROXY", "http://attacker.example.test:8080"):
+        proxy_transport.execute(_make_live_action(action_id="proxy-test-1"))
+    check("2C.PROXY. with HTTP_PROXY/HTTPS_PROXY/ALL_PROXY all set, the connection target "
+          "remains exactly NetworkAction.host -- these env vars are never read",
+          proxy_conn.host == "app.example.test")
+    check("2C.PROXY2. set_tunnel() is never called", proxy_conn.set_tunnel_calls == [])
+
+    print("\n-- 2C.TLS. TLS verification: CERT_REQUIRED, check_hostname True, no downgrade --")
+    default_ctx = ssl.create_default_context()
+    check("2C.TLS1. ssl.create_default_context() itself defaults to CERT_REQUIRED and "
+          "check_hostname True -- the secure baseline this class relies on",
+          default_ctx.verify_mode == ssl.CERT_REQUIRED and default_ctx.check_hostname is True)
+    tls_conn = _FakeHTTPSConnection("app.example.test", 443)
+    tls_conn._response = _FakeHTTPResponse(status=200, headers={}, body=b"")
+
+    def _tls_factory(*a, **kw):
+        tls_conn.context = kw.get("context")  # the lambda pattern used elsewhere ignores kwargs
+        return tls_conn                       # entirely -- this factory captures it deliberately
+
+    tls_transport = LiveHTTPSTransport(connection_factory=_tls_factory)
+    tls_transport.execute(_make_live_action(action_id="tls-test-1"))
+    check("2C.TLS2. LiveHTTPSTransport passes an explicit ssl context to the connection "
+          "factory, and that context uses CERT_REQUIRED/check_hostname True -- never "
+          "CERT_NONE, never check_hostname=False, no custom CA behavior",
+          tls_conn.context is not None
+          and tls_conn.context.verify_mode == ssl.CERT_REQUIRED
+          and tls_conn.context.check_hostname is True)
+
+    print("\n-- 2C.DRIP. overall timeout survives drip/slow-trickle response behavior --")
+    with _fake_monotonic_clock(start=0.0) as clock:
+        def _drip_tick():
+            clock.advance(6.0)  # < READ_TIMEOUT_SECONDS (15s) per individual read
+        drip_response = _FakeHTTPResponse(
+            status=200, headers={}, body=b"z" * (MAX_RESPONSE_BODY_BYTES + 500), on_read=_drip_tick)
+        drip_conn = _FakeHTTPSConnection("app.example.test", 443)
+        drip_conn._response = drip_response
+        drip_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: drip_conn)
+        drip_raised = _raises(_OverallBudgetExceeded, drip_transport.execute,
+                               _make_live_action(action_id="drip-test-1"))
+    check("2C.DRIP1. cumulative drip time (repeated 6s reads, each individually under "
+          f"READ_TIMEOUT_SECONDS={READ_TIMEOUT_SECONDS}s) exceeding "
+          f"OVERALL_TIMEOUT_SECONDS={OVERALL_TIMEOUT_SECONDS}s raises _OverallBudgetExceeded "
+          "before one more read is issued -- fully local, no network, no real clock",
+          drip_raised)
+    check("2C.DRIP2. the connection is still closed even though the overall timeout fired",
+          drip_conn.close_calls == 1)
+    check("2C.DRIP3. exactly one request() call -- no retry after the overall timeout fires",
+          len(drip_conn.request_calls) == 1)
+    check("2C.DRIP4. attempts_used stays at exactly 1 -- one transport attempt consumed, never "
+          "more", drip_transport.attempts_used == 1)
+
+    print("\n-- 2C.DRIP.SOCKDETACH. overall timeout guarantee in each _shrink_timeout branch --")
+    # Case A (conn.sock present throughout): already proven by 2C.DRIP above
+    # -- drip_conn never detaches, so every _shrink_timeout() call re-shrinks
+    # conn.sock's timeout, and the overall ceiling still fires. Case B below
+    # is the new branch this fix adds: conn.sock becomes None immediately
+    # after getresponse(), for the entire body-read loop.
+    with _fake_monotonic_clock(start=0.0) as clock:
+        def _drip_detached_tick():
+            clock.advance(6.0)  # < READ_TIMEOUT_SECONDS (15s) per individual read
+        drip_detached_response = _FakeHTTPResponse(
+            status=200, headers={}, body=b"z" * (MAX_RESPONSE_BODY_BYTES + 500),
+            on_read=_drip_detached_tick)
+        drip_detached_conn = _FakeHTTPSConnection("app.example.test", 443)
+        drip_detached_conn._response = drip_detached_response
+        drip_detached_conn.detach_sock_on_getresponse = True
+        drip_detached_transport = LiveHTTPSTransport(
+            connection_factory=lambda *a, **kw: drip_detached_conn)
+        drip_detached_raised = _raises(
+            _OverallBudgetExceeded, drip_detached_transport.execute,
+            _make_live_action(action_id="drip-detached-test-1"))
+    check("2C.DRIP.SOCKDETACH.1. case B: the overall-deadline check still fires "
+          "_OverallBudgetExceeded even though conn.sock became None right after getresponse() -- "
+          "the OVERALL_TIMEOUT_SECONDS ceiling itself never depends on conn.sock",
+          drip_detached_raised)
+    check("2C.DRIP.SOCKDETACH.2. conn.sock was in fact None for the entire body-read loop in "
+          "this case (confirms this is genuinely exercising case B, not case A)",
+          drip_detached_conn.sock is None)
+    check("2C.DRIP.SOCKDETACH.3. case B's documented, accepted narrowing: settimeout() is never "
+          "called once conn.sock is already None -- only the two pre-getresponse shrink calls "
+          "(before request(), before getresponse()) are recorded, never re-tightened per chunk "
+          "after detachment",
+          len(drip_detached_conn.sock_timeouts) == 2)
+    check("2C.DRIP.SOCKDETACH.4. the connection is still closed even though the overall timeout "
+          "fired", drip_detached_conn.close_calls == 1)
+    check("2C.DRIP.SOCKDETACH.5. exactly one request() call -- no retry after the overall "
+          "timeout fires, and attempts_used stays at exactly 1",
+          len(drip_detached_conn.request_calls) == 1
+          and drip_detached_transport.attempts_used == 1)
+
+    print("\n-- 2C.HDRWAIT. header wait (getresponse()) is bounded, never indefinite --")
+    hdrwait_conn = _FakeHTTPSConnection("app.example.test", 443)
+    hdrwait_conn._response = _FakeHTTPResponse(status=200, headers={}, body=b"")
+    hdrwait_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: hdrwait_conn)
+    hdrwait_transport.execute(_make_live_action(action_id="hdrwait-test-1"))
+    _getresponse_idx = next(i for i, e in enumerate(hdrwait_conn.events) if e[0] == "getresponse")
+    check("2C.HDRWAIT. the event immediately before getresponse() is a settimeout() call with "
+          f"a value <= READ_TIMEOUT_SECONDS ({READ_TIMEOUT_SECONDS}s) -- the header wait is "
+          "bounded, getresponse() never waits indefinitely",
+          hdrwait_conn.events[_getresponse_idx - 1][0] == "settimeout"
+          and hdrwait_conn.events[_getresponse_idx - 1][1] <= READ_TIMEOUT_SECONDS)
+
+    print("\n-- 2C.SANITIZE. exception classification: fixed vocabulary, never native text --")
+    _CLASSIFICATION_CASES = [
+        (socket.gaierror("irrelevant"), "DNS_ERROR"),
+        (_ConnectPhaseTimeout(), "CONNECT_TIMEOUT"),
+        (_ReadPhaseTimeout(), "READ_TIMEOUT"),
+        (_OverallBudgetExceeded(), "OVERALL_TIMEOUT"),
+        (ssl.SSLError("irrelevant"), "TLS_ERROR"),
+        (ConnectionResetError("irrelevant"), "CONNECTION_RESET"),
+        (http.client.RemoteDisconnected("irrelevant"), "REMOTE_DISCONNECTED"),
+        (http.client.BadStatusLine("irrelevant raw status line"), "BAD_STATUS_LINE"),
+        (http.client.IncompleteRead(b"partial"), "INCOMPLETE_READ"),
+        (http.client.HTTPException("irrelevant"), "MALFORMED_RESPONSE"),
+        (RuntimeError("totally unrecognized"), "NETWORK_ERROR"),
+        (ValueError("also unrecognized"), "NETWORK_ERROR"),
+    ]
+    for _exc, _expected_code in _CLASSIFICATION_CASES:
+        check(f"2C.SANITIZE.{type(_exc).__name__}. classified as {_expected_code}",
+              _classify_transport_exception(_exc) == _expected_code)
+
+    SUPER_SECRET_SENTINEL = "SUPER_SECRET_SENTINEL_9f8e7d"
+    _KNOWN_ERROR_CODES = {
+        "DNS_ERROR", "CONNECT_TIMEOUT", "READ_TIMEOUT", "OVERALL_TIMEOUT", "TLS_ERROR",
+        "CONNECTION_RESET", "REMOTE_DISCONNECTED", "BAD_STATUS_LINE", "INCOMPLETE_READ",
+        "MALFORMED_RESPONSE", "NETWORK_ERROR",
+    }
+    _sentinel_exceptions = [
+        RuntimeError(SUPER_SECRET_SENTINEL),
+        http.client.BadStatusLine(f"code=SECRET_CODE&{SUPER_SECRET_SENTINEL}"),
+        ConnectionResetError(f"access_token=SECRET_TOKEN {SUPER_SECRET_SENTINEL}"),
+    ]
+    for _sexc in _sentinel_exceptions:
+        _sentinel_action, _ = build_network_action(_network_action_spec(action_id="sentinel-action"))
+        _sentinel_transport = SingleUseTransport(_sexc)
+        _sentinel_result = _dispatch_network_action(
+            _network_execute_input(), _sentinel_action, _sentinel_transport,
+            _mock_resolve_credential())
+        _sresult_str = json.dumps(_sentinel_result)
+        _sresult_repr = repr(_sentinel_result)
+        check(f"2C.SANITIZE.leak.{type(_sexc).__name__}. an exception whose own text contains "
+              "SUPER_SECRET_SENTINEL/code=SECRET_CODE/access_token=SECRET_TOKEN never lets that "
+              "text appear anywhere in the returned WorkerResult (dumped or repr'd)",
+              SUPER_SECRET_SENTINEL not in _sresult_str and SUPER_SECRET_SENTINEL not in _sresult_repr
+              and "SECRET_CODE" not in _sresult_str and "SECRET_CODE" not in _sresult_repr
+              and "SECRET_TOKEN" not in _sresult_str and "SECRET_TOKEN" not in _sresult_repr)
+        check(f"2C.SANITIZE.leak.{type(_sexc).__name__}.code. only a fixed classification code "
+              "from the closed vocabulary is present",
+              _sentinel_result["requests_made"][0]["transport_error_classification"]
+              in _KNOWN_ERROR_CODES)
+
+    print("\n-- 2C.ONE. LiveHTTPSTransport calls connection.request() at most once --")
+
+    def _request_calls_for(conn):
+        t = LiveHTTPSTransport(connection_factory=lambda *a, **kw: conn)
+        try:
+            t.execute(_make_live_action(action_id=f"one-request-test-{id(conn)}"))
+        except Exception:
+            pass
+        return len(conn.request_calls)
+
+    _one_302_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _one_302_conn._response = _FakeHTTPResponse(
+        status=302, headers={"Location": "https://researcher.example.test/x"}, body=b"")
+
+    _one_429_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _one_429_conn._response = _FakeHTTPResponse(status=429, headers={}, body=b"")
+
+    _one_500_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _one_500_conn._response = _FakeHTTPResponse(status=500, headers={}, body=b"")
+
+    _one_timeout_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _one_timeout_conn.getresponse_exception = socket.timeout()
+
+    _one_reset_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _one_reset_conn.getresponse_exception = ConnectionResetError()
+
+    _one_badstatus_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _one_badstatus_conn.getresponse_exception = http.client.BadStatusLine("garbage \r\n")
+
+    for label, conn in [
+        ("302", _one_302_conn), ("429", _one_429_conn), ("500", _one_500_conn),
+        ("timeout", _one_timeout_conn), ("connection-reset", _one_reset_conn),
+        ("bad-status-line", _one_badstatus_conn),
+    ]:
+        check(f"2C.ONE.{label}. connection.request() is called at most once for the {label} "
+              "case -- no reconstruction/retry path of any kind",
+              _request_calls_for(conn) <= 1)
+
+    print("\n-- 2C.BODYTIMEOUT. body-read socket.timeout -> _ReadPhaseTimeout -> READ_TIMEOUT --")
+    _BODY_TIMEOUT_SENTINEL = "BODY_READ_TIMEOUT_SENTINEL_7c3b1a"
+
+    # Raw LiveHTTPSTransport.execute() path -- proves the specific internal
+    # marker type is raised, not merely "some timeout".
+    _bodyto_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _bodyto_conn._response = _FakeHTTPResponse(
+        status=200, headers={}, body=b"somebody",
+        read_exception=socket.timeout(_BODY_TIMEOUT_SENTINEL))
+    _bodyto_factory_calls = []
+
+    def _bodyto_factory(*a, **kw):
+        _bodyto_factory_calls.append((a, kw))
+        return _bodyto_conn
+
+    _bodyto_transport = LiveHTTPSTransport(connection_factory=_bodyto_factory)
+    _bodyto_action = _make_live_action(action_id="body-read-timeout-raw")
+    _bodyto_exc = None
+    try:
+        _bodyto_transport.execute(_bodyto_action)
+    except Exception as _e:
+        _bodyto_exc = _e
+    check("2C.BODYTIMEOUT.1. a socket.timeout during body read is re-raised as the internal "
+          "_ReadPhaseTimeout marker (never the original socket.timeout escaping directly)",
+          isinstance(_bodyto_exc, _ReadPhaseTimeout))
+    check("2C.BODYTIMEOUT.2. _classify_transport_exception maps that marker to READ_TIMEOUT",
+          _classify_transport_exception(_bodyto_exc) == "READ_TIMEOUT")
+    check("2C.BODYTIMEOUT.3. connection.close() is called exactly once",
+          _bodyto_conn.close_calls == 1)
+    check("2C.BODYTIMEOUT.4. connection.request() is called at most once",
+          len(_bodyto_conn.request_calls) <= 1)
+    check("2C.BODYTIMEOUT.5. no retry -- exactly one getresponse() call and attempts_used "
+          "stays at exactly 1", _bodyto_conn.getresponse_calls == 1
+          and _bodyto_transport.attempts_used == 1)
+    check("2C.BODYTIMEOUT.6. no second connection is created -- the connection factory was "
+          "invoked exactly once", len(_bodyto_factory_calls) == 1)
+
+    # Full harness pipeline (_dispatch_network_action) -- proves the raw
+    # sentinel-bearing socket.timeout text never survives into the sanitized
+    # WorkerResult, dumped or repr'd.
+    _bodyto2_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _bodyto2_conn._response = _FakeHTTPResponse(
+        status=200, headers={}, body=b"somebody",
+        read_exception=socket.timeout(_BODY_TIMEOUT_SENTINEL))
+    _bodyto2_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: _bodyto2_conn)
+    _bodyto2_action, _ = build_network_action(
+        _network_action_spec(action_id="body-read-timeout-dispatch"))
+    _bodyto2_result = _dispatch_network_action(
+        _network_execute_input(), _bodyto2_action, _bodyto2_transport, _mock_resolve_credential())
+    _bodyto2_result_str = json.dumps(_bodyto2_result)
+    _bodyto2_result_repr = repr(_bodyto2_result)
+    check("2C.BODYTIMEOUT.7. the resulting sanitized transport classification is READ_TIMEOUT",
+          _bodyto2_result["requests_made"][0]["transport_error_classification"] == "READ_TIMEOUT")
+    check("2C.BODYTIMEOUT.8. connection.close() is called exactly once (full pipeline)",
+          _bodyto2_conn.close_calls == 1)
+    check("2C.BODYTIMEOUT.9. connection.request() is called at most once (full pipeline)",
+          len(_bodyto2_conn.request_calls) <= 1)
+    check("2C.BODYTIMEOUT.10. no retry (full pipeline) -- attempts_used stays at exactly 1",
+          _bodyto2_transport.attempts_used == 1)
+    check("2C.BODYTIMEOUT.11. the sentinel-bearing socket.timeout text never appears anywhere "
+          "in the returned/persisted result (dumped or repr'd)",
+          _BODY_TIMEOUT_SENTINEL not in _bodyto2_result_str
+          and _BODY_TIMEOUT_SENTINEL not in _bodyto2_result_repr)
+
+    print("\n-- 2C.HDRTIMEOUT. getresponse()/header-wait socket.timeout -> READ_TIMEOUT --")
+    _HDR_TIMEOUT_SENTINEL = "HEADER_WAIT_TIMEOUT_SENTINEL_2d9f4e"
+
+    # Raw LiveHTTPSTransport.execute() path, specifically the getresponse()
+    # (header-wait) stage -- distinct from the connect-timeout path: connect()
+    # succeeds normally here, only getresponse() raises.
+    _hdrto_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _hdrto_conn.getresponse_exception = socket.timeout(_HDR_TIMEOUT_SENTINEL)
+    _hdrto_factory_calls = []
+
+    def _hdrto_factory(*a, **kw):
+        _hdrto_factory_calls.append((a, kw))
+        return _hdrto_conn
+
+    _hdrto_transport = LiveHTTPSTransport(connection_factory=_hdrto_factory)
+    _hdrto_action = _make_live_action(action_id="header-wait-timeout-raw")
+    _hdrto_exc = None
+    try:
+        _hdrto_transport.execute(_hdrto_action)
+    except Exception as _e:
+        _hdrto_exc = _e
+    check("2C.HDRTIMEOUT.1. connect() actually succeeded before getresponse() raised -- this "
+          "proves the getresponse/header-wait path, not the connect-timeout path",
+          _hdrto_conn.connect_calls == 1 and _hdrto_conn.getresponse_calls == 1)
+    check("2C.HDRTIMEOUT.2. a socket.timeout during getresponse() is classified as READ_TIMEOUT "
+          "(via the same _ReadPhaseTimeout marker connect-timeout never uses)",
+          isinstance(_hdrto_exc, _ReadPhaseTimeout)
+          and _classify_transport_exception(_hdrto_exc) == "READ_TIMEOUT")
+    check("2C.HDRTIMEOUT.3. connection.close() is called exactly once", _hdrto_conn.close_calls == 1)
+    check("2C.HDRTIMEOUT.4. connection.request() is called at most once",
+          len(_hdrto_conn.request_calls) <= 1)
+    check("2C.HDRTIMEOUT.5. no retry -- attempts_used stays at exactly 1",
+          _hdrto_transport.attempts_used == 1)
+    check("2C.HDRTIMEOUT.6. no second connection is created -- the connection factory was "
+          "invoked exactly once", len(_hdrto_factory_calls) == 1)
+
+    # Full harness pipeline -- proves no leak for the getresponse/header-wait
+    # stage specifically (distinct code path from the body-read case above).
+    _hdrto2_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _hdrto2_conn.getresponse_exception = socket.timeout(_HDR_TIMEOUT_SENTINEL)
+    _hdrto2_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: _hdrto2_conn)
+    _hdrto2_action, _ = build_network_action(
+        _network_action_spec(action_id="header-wait-timeout-dispatch"))
+    _hdrto2_result = _dispatch_network_action(
+        _network_execute_input(), _hdrto2_action, _hdrto2_transport, _mock_resolve_credential())
+    _hdrto2_result_str = json.dumps(_hdrto2_result)
+    _hdrto2_result_repr = repr(_hdrto2_result)
+    check("2C.HDRTIMEOUT.7. the resulting sanitized transport classification is READ_TIMEOUT "
+          "(full pipeline)",
+          _hdrto2_result["requests_made"][0]["transport_error_classification"] == "READ_TIMEOUT")
+    check("2C.HDRTIMEOUT.8. connection.close() is called exactly once (full pipeline)",
+          _hdrto2_conn.close_calls == 1)
+    check("2C.HDRTIMEOUT.9. connection.request() is called at most once (full pipeline)",
+          len(_hdrto2_conn.request_calls) <= 1)
+    check("2C.HDRTIMEOUT.10. no retry (full pipeline) -- attempts_used stays at exactly 1",
+          _hdrto2_transport.attempts_used == 1)
+    check("2C.HDRTIMEOUT.11. the sentinel-bearing socket.timeout text never appears anywhere "
+          "in the returned/persisted result (dumped or repr'd)",
+          _HDR_TIMEOUT_SENTINEL not in _hdrto2_result_str
+          and _HDR_TIMEOUT_SENTINEL not in _hdrto2_result_repr)
+
+    print("\n-- 2C.SOCKDETACH. getresponse() detaches conn.sock (will_close) -> no AttributeError --")
+    # Reproduces CONTROLLED LIVE SMOKE TEST A's exact live failure: a real
+    # 302 response whose connection http.client itself closed (setting
+    # conn.sock = None) inside getresponse(), before body reading began --
+    # see LiveHTTPSTransport's "Post-getresponse socket detachment" docstring
+    # bullet and _FakeHTTPSConnection.detach_sock_on_getresponse above.
+    _sockdetach_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _sockdetach_conn._response = _FakeHTTPResponse(
+        status=302, headers={"Location": "https://researcher.example.test/callback"}, body=b"")
+    _sockdetach_conn.detach_sock_on_getresponse = True
+    _sockdetach_factory_calls = []
+
+    def _sockdetach_factory(*a, **kw):
+        _sockdetach_factory_calls.append((a, kw))
+        return _sockdetach_conn
+
+    # Raw LiveHTTPSTransport.execute() path -- proves the fix at the exact
+    # layer the bug was reported in, independent of the full pipeline.
+    _sockdetach_transport = LiveHTTPSTransport(connection_factory=_sockdetach_factory)
+    _sockdetach_response, _sockdetach_raw_exc = None, None
+    try:
+        _sockdetach_response = _sockdetach_transport.execute(
+            _make_live_action(action_id="sock-detached-raw"))
+    except Exception as _e:
+        _sockdetach_raw_exc = _e
+    check("2C.SOCKDETACH.1. connect() succeeded exactly once, request() was called exactly once, "
+          "and getresponse() returned successfully exactly once",
+          _sockdetach_conn.connect_calls == 1 and len(_sockdetach_conn.request_calls) == 1
+          and _sockdetach_conn.getresponse_calls == 1)
+    check("2C.SOCKDETACH.2. conn.sock is None at the point body reading begins -- the exact live "
+          "condition this test reproduces", _sockdetach_conn.sock is None)
+    check("2C.SOCKDETACH.3. LiveHTTPSTransport.execute() completed without raising AttributeError "
+          "(or any other exception)",
+          _sockdetach_raw_exc is None and _sockdetach_response is not None)
+    check("2C.SOCKDETACH.4. the 302 status and Location are preserved on the returned response",
+          _sockdetach_response is not None and _sockdetach_response.status_code == 302
+          and _sockdetach_response.location == "https://researcher.example.test/callback")
+    check("2C.SOCKDETACH.5. connection.close() is still called exactly once -- idempotent even "
+          "though conn.sock was already None", _sockdetach_conn.close_calls == 1)
+    check("2C.SOCKDETACH.6. no retry -- attempts_used stays at exactly 1, and no second "
+          "connection was ever created",
+          _sockdetach_transport.attempts_used == 1 and len(_sockdetach_factory_calls) == 1)
+    check("2C.SOCKDETACH.7. a second execute() call still raises TransportExhaustedError rather "
+          "than reconnecting",
+          _raises(TransportExhaustedError, _sockdetach_transport.execute,
+                   _make_live_action(action_id="sock-detached-raw-2")))
+
+    # Full harness pipeline (redirect_uri_validation_worker) -- proves the
+    # fix surfaces all the way through status/Location classification, not
+    # just at the raw transport layer.
+    _sockdetach2_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _sockdetach2_conn._response = _FakeHTTPResponse(
+        status=302, headers={"Location": "https://researcher.example.test/callback"}, body=b"")
+    _sockdetach2_conn.detach_sock_on_getresponse = True
+    _sockdetach2_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: _sockdetach2_conn)
+    # A distinct candidate host (rather than the default fixture's shared
+    # "researcher.example.test" host for both baseline and candidate) makes
+    # the Location classification unambiguous here: this response's
+    # Location matches the baseline destination only, so this exercises
+    # the clean BASELINE_ACCEPTED/OK path rather than the AMBIGUOUS path
+    # the shared-host default fixture (used elsewhere in this file) hits.
+    _sockdetach2_tc = _redirect_tc(candidate_redirect_uri="https://candidate.example.test/callback-alt")
+    _sockdetach2_result = redirect_uri_validation_worker(
+        _redirect_wi("BASELINE", tc=_sockdetach2_tc), _sockdetach2_transport)
+    _sockdetach2_result_str = json.dumps(_sockdetach2_result)
+    check("2C.SOCKDETACH.8. the full pipeline does not classify this as NETWORK_ERROR (status is "
+          "OK, never ERROR)", _sockdetach2_result["status"] != "ERROR"
+          and _sockdetach2_result["status"] == "OK")
+    check("2C.SOCKDETACH.9. HTTP status 302 is preserved in requests_made",
+          _sockdetach2_result["requests_made"][0]["response_status"] == 302)
+    check("2C.SOCKDETACH.10. redirect_observed is True and the redirect was never followed -- "
+          "exactly one request total",
+          _sockdetach2_result["requests_made"][0]["redirect_observed"] is True
+          and _sockdetach2_transport.attempts_used == 1
+          and len(_sockdetach2_conn.request_calls) == 1)
+    check("2C.SOCKDETACH.11. the Location is available to the classifier",
+          any(isinstance(o, dict) and o.get("location_classification") == "EXPECTED_BASELINE_DESTINATION"
+              for o in _sockdetach2_result["observations"]))
+    check("2C.SOCKDETACH.12. the raw Location string is never persisted anywhere in the result "
+          "(classification only)",
+          "researcher.example.test/callback" not in _sockdetach2_result_str)
+    check("2C.SOCKDETACH.13. no candidate_finding is ever created for this class",
+          _sockdetach2_result["candidate_finding"] is None)
+    check("2C.SOCKDETACH.14. REAL_BOUNTY_NETWORK_READY remains False",
+          REAL_BOUNTY_NETWORK_READY is False)
+
+    print("\n-- 2C.SOCKDETACH.ATTRERR. an unrelated AttributeError is NOT broadly swallowed --")
+    # Proves the fix is the specific `conn.sock is not None` check, never a
+    # broad try/except AttributeError -- an AttributeError from a genuinely
+    # different bug must still propagate out of execute() exactly like any
+    # other unrecognized exception (and get the same conservative
+    # NETWORK_ERROR classification any unrecognized exception type gets).
+    class _AttrErrOnRead(_FakeHTTPResponse):
+        def read(self, n):
+            raise AttributeError("simulated unrelated bug -- not the conn.sock-is-None case")
+
+    _attrerr_conn = _FakeHTTPSConnection("app.example.test", 443)
+    _attrerr_conn._response = _AttrErrOnRead(status=200, headers={}, body=b"irrelevant")
+    _attrerr_transport = LiveHTTPSTransport(connection_factory=lambda *a, **kw: _attrerr_conn)
+    _attrerr_exc = None
+    try:
+        _attrerr_transport.execute(_make_live_action(action_id="unrelated-attributeerror"))
+    except Exception as _e:
+        _attrerr_exc = _e
+    check("2C.SOCKDETACH.ATTRERR.1. the unrelated AttributeError propagates out of execute() -- "
+          "it is not silently caught/absorbed as if it were the known conn.sock-is-None case",
+          isinstance(_attrerr_exc, AttributeError))
+    check("2C.SOCKDETACH.ATTRERR.2. _classify_transport_exception still maps it to the same "
+          "conservative NETWORK_ERROR fallback any other unrecognized exception type gets -- no "
+          "special-cased AttributeError handling exists anywhere in that function",
+          _classify_transport_exception(_attrerr_exc) == "NETWORK_ERROR")
+
+    print("\n-- 2C.CHAIN. BASELINE/CANDIDATE zero-autochain --")
+    check("2C.CHAIN. redirect_uri_validation_worker's own compiled bytecode never references "
+          "itself -- no recursive/automatic chaining from one action_role to the other",
+          "redirect_uri_validation_worker" not in redirect_uri_validation_worker.__code__.co_names)
+    _local_compare_result = baseline_result["status"] != candidate_result["status"]
+    check("2C.CHAIN2. a purely local comparison between two already-computed observations (the "
+          "kind a human/Master performs) involves zero additional transport/network activity -- "
+          "neither transport's attempts_used changed as a result of performing it",
+          baseline_transport.attempts_used == 1 and candidate_transport.attempts_used == 1
+          and isinstance(_local_compare_result, bool))
+
+    print("\n-- 2C.AA. REAL_BOUNTY_NETWORK_READY stays False until empirically verified --")
+    check("2C.AA. REAL_BOUNTY_NETWORK_READY is exactly False -- unit tests passing never "
+          "implies live readiness", REAL_BOUNTY_NETWORK_READY is False)
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

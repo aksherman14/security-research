@@ -1375,7 +1375,12 @@ call, never a single raw URL string:
   into any persisted output.
 - `header_references` — references only (never raw header values) to
   headers the live call would need; resolved, if at all, only at the
-  transport boundary, never persisted.
+  transport boundary, never persisted. An entry naming the `Host` header
+  (checked case-insensitively) is rejected at construction time
+  (`HOST_HEADER_OVERRIDE_REJECTED`, see "Deliverable A" under "Status:
+  Slice 2C") — `host` above is the only source of truth for the DNS
+  destination, TLS SNI hostname, and HTTP `Host` header; nothing on
+  `header_references` may ever supply or override it.
 - `body_classification` — a label for what kind of body (if any) the
   request carries, never the raw body itself.
 - `expected_redirect_behavior` — always `"MUST_NOT_FOLLOW"` in this
@@ -1872,6 +1877,608 @@ bounty/production target — never merely before "this worker's code looks
 done."** Slice 2B does not run this smoke test; it only documents that it
 is required and states exactly what it must confirm.
 
+## Status: Slice 2C — one network-capable class (additive; Slice 1/2A/2B frozen)
+
+Slice 2C has exactly two deliverables on top of the frozen Slice 2B
+harness above: (A) a verified/designed **actual** HTTP execution mechanism
+for the harness's timeout/redirect/bounded-response properties, and (B)
+exactly one network-capable class, `OAUTH_REDIRECT_URI_VALIDATION`. Nothing
+else changes. Every Slice 2B invariant (one action = max one request, no
+retries, no auto redirect, HTTPS only, the `GET|HEAD|OPTIONS|POST` harness
+maximum, immutable `NetworkAction`, exact planned host, safe path
+validation, secret-safe audit, bounded response, the fixed timeout model,
+neutral `TransportResult`, `TransportExhaustedError` staying structural
+only, the human speedbump, and provider neutrality) is unchanged and still
+governs this slice exactly as documented above.
+
+A later hardening pass within this same slice (adversarial pre-smoke-test
+review) additively closed the items required before a **controlled,
+researcher-owned** live smoke test may run: Host-header-override
+rejection (structural, checked case-insensitively, fail-closed before
+dispatch), a fresh connection per action with `close()` always in
+`finally`, no proxy/tunnel support, explicit TLS certificate/hostname
+verification, an overall timeout that genuinely survives drip/slow-trickle
+response behavior (not just any single slow read), a bounded header wait,
+and exception-type-only sanitization (never native exception text). None
+of this widens `NETWORK_EXECUTE_CAPABLE_CLASSES` beyond the one class in
+deliverable (B), and none of it authorizes running TEST A/B/C or any
+bounty-target request — see "Controlled smoke-test procedure" and
+"Pre-bounty deferred items" below.
+
+### Deliverable A: the actual HTTP execution mechanism
+
+The selected mechanism is Python's own standard-library `http.client`,
+wired by hand for the five properties Slice 2B's "Response limits"/"Timeout
+model" sections left as future-live blockers — never `requests`/`urllib3`/
+`httpx`, and never a new runtime dependency added merely for architectural
+consistency. `requests`/`urllib3`/`httpx` all auto-follow redirects and
+provide session-level retry by default; both would have to be actively
+disabled and then trusted to *stay* disabled on every call site forever.
+`http.client` has no redirect-following or retry code path in the first
+place — there is nothing to disable, which is a structural guarantee, not
+a configuration choice that could silently regress. It is also already in
+the standard library.
+
+The reference implementation (`LiveHTTPSTransport` in
+`tests/test_oauth_authentication_testing_worker.py`) achieves each required
+property as follows:
+
+- **One invocation, fresh connection per action** — exactly one `connect()`
+  + one `request()` + one `getresponse()` + one `close()`, guarded by the
+  same `attempts_used`/`max_attempts=1` budget discipline `SingleUseTransport`
+  already uses. `__init__` takes only a connection *factory*, never a
+  connection instance; `execute()` calls it exactly once. There is no pool,
+  no session, no keep-alive, and nothing on this class (or any object
+  holding it) stores a connection for reuse — a second human-approved
+  action always means a brand-new `LiveHTTPSTransport` over a brand-new
+  `connection_factory()` call, never the same connection twice.
+- **Close in `finally`, for every path after construction** — the
+  connection is always closed in a `finally` that wraps every stage from
+  `connect()` through the body-read loop, so success, every redirect/
+  client-error/server-error status, and every exception (timeout, TLS
+  error, connection reset, malformed response, bounded-read truncation)
+  alike still close the connection exactly once. If constructing the
+  connection itself fails, there is of course nothing yet to close.
+- **Redirects disabled** — `redirect_following_disabled` is a fixed class
+  attribute, always `True`, never a configurable option: `http.client`
+  literally has no redirect-following implementation to turn off.
+- **No proxy/tunnel** — the connection factory is called with only
+  `(host, port, timeout=..., context=...)`. `HTTP_PROXY`/`HTTPS_PROXY`/
+  `ALL_PROXY` are never read (unlike `urllib.request`, `http.client` never
+  consults them on its own, and nothing in this class adds that), and
+  `set_tunnel()`/`CONNECT` are never called anywhere in this class. The
+  connection's destination is always exactly `NetworkAction.host`,
+  regardless of what proxy-shaped environment variables happen to be set
+  in the process.
+- **Host is a single source of truth, and cannot be overridden** —
+  `NetworkAction.host` is the only value ever used for the DNS destination
+  (the first connection-factory argument), the TLS SNI hostname
+  (`http.client.HTTPSConnection` derives SNI from that same argument), and
+  the HTTP `Host` header (`http.client` derives it from that same
+  connection host/port, and `request()` is never called with a `headers`
+  argument here, so there is no path by which anything could override it).
+  A `NetworkAction` whose `header_references` names the `Host` header —
+  checked case-insensitively (`Host`/`host`/`HOST`/`hOsT`/any casing) — is
+  rejected at construction time by `build_network_action`
+  (`HOST_HEADER_OVERRIDE_REJECTED`, never silently accepted and ignored),
+  and `LiveHTTPSTransport.execute()` re-checks the same condition itself as
+  defense-in-depth, immediately on entry and before any connection work
+  begins or any attempt is consumed.
+- **Path-only request target** — `request()` is always called with a bare
+  `/path?query` string built from `NetworkAction.path`/`query_parameters`;
+  `validate_planned_path` already requires `path` to start with `/` and
+  forbids `?`/`#`/control characters inside it, so there is no value on a
+  `NetworkAction` from which an absolute-form `https://host/...` request
+  line could ever be assembled.
+- **TLS verification** — `connection_factory` is always called with an
+  explicit `context=ssl.create_default_context()`. CPython's own default
+  context has `verify_mode == ssl.CERT_REQUIRED` and
+  `check_hostname == True`; this class never constructs or accepts an
+  unverified context, never sets `CERT_NONE`, never sets `check_hostname`
+  to `False`, and adds no custom CA behavior.
+- **Connect timeout** — passed straight to the connection factory
+  (`timeout=CONNECT_TIMEOUT_SECONDS`), bounding the TCP/TLS handshake. A
+  socket timeout during `connect()` is re-raised as the sanitized
+  `_ConnectPhaseTimeout` marker (never the original `socket.timeout`'s own
+  text).
+- **Read timeout, including the header wait** — the socket timeout is set
+  immediately after connect, before the request is even sent, and again
+  before `getresponse()` (bounding how long the response *headers* may be
+  waited on — `getresponse()` never waits indefinitely) and before every
+  body-read chunk. A socket timeout during any of these is re-raised as
+  the sanitized `_ReadPhaseTimeout` marker.
+- **Overall timeout, survives drip/slow-trickle responses** — before every
+  blocking stage (the request send, the response headers, and each body
+  chunk), the socket timeout is *shrunk* to whatever remains of
+  `OVERALL_TIMEOUT_SECONDS` (capped at `READ_TIMEOUT_SECONDS`), and an
+  already-exhausted budget raises `_OverallBudgetExceeded` before issuing
+  one more blocking call rather than after silently exceeding it. This is
+  a genuine, per-call-recomputed guarantee (using `time.monotonic()`
+  against a fixed deadline), not a single fixed socket timeout reused
+  unchanged across every read — so a target that responds in many small,
+  individually-fast chunks cannot keep the connection open past the
+  overall ceiling merely because no single chunk was itself slow.
+- **Bounded response** — the body is read in fixed-size chunks via the
+  response object's own bounded `.read(n)` (never the unbounded `.read()`),
+  stopping at `MAX_RESPONSE_BODY_BYTES + 1` bytes. The one extra byte
+  exists only so the existing, unmodified `_classify_response_body`
+  truncation check downstream can correctly detect that more data
+  existed — it is never itself persisted, since that function already
+  slices back down to exactly `MAX_RESPONSE_BODY_BYTES` before anything is
+  recorded.
+- **No retry of any kind, including auto-auth retry** — no loop calls
+  `request()`/`getresponse()` more than once per `execute()` (`request()`
+  is called at most once regardless of whether the outcome is a redirect,
+  a `429`, a `5xx`, a timeout, a connection reset, or a malformed status
+  line), and `http.client` has no authentication logic at all (no
+  `WWW-Authenticate` handling, no credential cache) for there to be a
+  retry of.
+- **Exception sanitization** — every exception `LiveHTTPSTransport` raises
+  or lets escape is either one of its own sanitized marker types
+  (`_ConnectPhaseTimeout`, `_ReadPhaseTimeout`, `_OverallBudgetExceeded`)
+  or an untouched stdlib exception whose *type* — never its text — the
+  caller (`_dispatch_network_action`) maps via `_classify_transport_exception`
+  to one of a fixed, closed vocabulary: `DNS_ERROR`, `CONNECT_TIMEOUT`,
+  `READ_TIMEOUT`, `OVERALL_TIMEOUT`, `TLS_ERROR`, `CONNECTION_RESET`,
+  `REMOTE_DISCONNECTED`, `BAD_STATUS_LINE`, `INCOMPLETE_READ`,
+  `MALFORMED_RESPONSE`, or the conservative fallback `NETWORK_ERROR` for
+  anything unrecognized. `str(exc)`/`repr(exc)`/`exc.args` (which could
+  carry a raw hostname, URL, header value, or response fragment — e.g.
+  `http.client.BadStatusLine`'s own `.line`) are never inspected,
+  formatted, or persisted anywhere — only this fixed code is, alongside
+  the existing generic, non-derived error message
+  `_dispatch_network_action` already returns. This is additive to (never a
+  replacement for) the query/redirect_uri/Location/response-body redaction
+  Slice 2B/2C already apply everywhere else in this harness.
+
+`LiveHTTPSTransport` is **never exercised against a real socket anywhere
+in this project's test suite** — every test injects a fake
+`connection_factory` (and, for the overall-timeout test, a fake
+`time.monotonic()` clock) so the reference logic is proven correct (one
+connect/request/getresponse/close per action, a fresh connection per
+action, close-in-`finally` across representative success/redirect/
+timeout/connection-reset/malformed-status/bounded-response outcomes,
+proxy environment variables ignored, `set_tunnel()` never called, TLS
+context verification, host-header-override rejection, bounded header
+wait, cumulative drip-response timing genuinely exceeding the overall
+deadline even though no single read did, and exception-type-only
+sanitization) without ever touching a real network interface or a real
+clock. This proves the *documented reference logic*, exactly the same
+honest limitation already stated for `SingleUseTransport` in "Live
+enforcement limitation" above — it does not by itself prove a live client
+empirically behaves this way against a real target. That empirical proof
+is the separate, deferred controlled smoke test below.
+
+No `BLOCKED_HTTP_CLIENT` condition applies: every required property above
+is achievable with the standard library alone, so this deliverable is not
+blocked.
+
+### Deliverable B: `NETWORK_EXECUTE_CAPABLE_CLASSES` — exactly one class
+
+```
+NETWORK_EXECUTE_CAPABLE_CLASSES = frozenset({"OAUTH_REDIRECT_URI_VALIDATION"})
+NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES = frozenset()
+```
+
+This is the deliberate, visible change to the constant Slice 2B's own
+"`NETWORK_EXECUTE_CAPABLE_CLASSES` — a structural, empty set in this slice"
+section anticipated — never a silent side effect of anything else in this
+slice. A load-time invariant asserts the set equals exactly this one
+member; there is no future-class placeholder of any kind. Every one of the
+other 22 canonical classes remains exactly as fail-closed
+(`BLOCKED`/`SETUP`/`NETWORK_EXECUTE_UNSUPPORTED_CLASS`, zero requests) as
+in Slice 2B.
+
+`NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES` stays empty: no class — including
+the one newly network-capable one — ever auto-confirms a `candidate_finding`
+in this slice. A candidate appearing accepted still requires mandatory
+human `FINDING_VALIDITY` judgment; see "Response interpretation" below.
+
+### Method restricted to `GET` for this class
+
+`OAUTH_REDIRECT_URI_VALIDATION`'s live harness in this slice accepts `GET`
+only, even though the Slice 2B harness itself can represent
+`HEAD`/`OPTIONS`/`POST` too. There is no `method` field anywhere on
+`RedirectUriTestCase` (below) for a caller to supply — the class-layer
+`NetworkAction` builder always constructs `method="GET"` itself, so there
+is nothing to substitute and nothing a hostile input could override. An
+unrecognized extra key on the test case (e.g. a stray `"method": "POST"`)
+is simply never read.
+
+### `RedirectUriTestCase` — the required, human/planner-supplied test case
+
+This is controlled **differential** testing. The class layer requires an
+explicitly supplied test case; it never generates, mutates, fuzzes, or
+enumerates a candidate redirect URI. Conceptually:
+
+```json
+{
+  "test_case_id": "",
+  "baseline_redirect_uri": "",
+  "candidate_redirect_uri": "",
+  "expected_client_id": "",
+  "response_type": "",
+  "scope": null,
+  "controlled_state_present": false,
+  "target_authorize_host": "",
+  "target_authorize_path": "",
+  "researcher_controlled_client": false,
+  "researcher_controlled_redirect_destination": false
+}
+```
+
+- `test_case_id`, `baseline_redirect_uri`, `candidate_redirect_uri`,
+  `expected_client_id`, `response_type`, `target_authorize_host`, and
+  `target_authorize_path` must each be a non-empty string — any missing or
+  non-string value is `BLOCKED`/`SETUP`/`REDIRECT_TEST_CASE_MISSING`.
+- `scope`, if supplied, must be a string (an optional, bounded query value
+  — see "Query construction" below); `controlled_state_present`, if
+  supplied, must be a boolean. Either being present with the wrong type is
+  `BLOCKED`/`SETUP`/`REDIRECT_TEST_CASE_MALFORMED`.
+- `controlled_state_present` is **purely descriptive** — it tells a human
+  reader that the flow being replicated uses `state`, for context. It is
+  never read to synthesize a `state` query parameter; see "Query
+  construction" below. This worker never turns Slice 2C into state/nonce/
+  PKCE testing.
+- Both `baseline_redirect_uri` and `candidate_redirect_uri` must be an
+  `https://` URL whose hostname independently passes the same
+  `normalize_planned_host` hardening every other planned host in this
+  harness already must pass (Slice 2B's "Host validation hardening" —
+  this already rejects IP literals and bare `localhost`, with no override
+  flag introduced in this slice). A baseline that fails this is
+  `BLOCKED`/`SETUP`/`REDIRECT_BASELINE_DESTINATION_INVALID`; a candidate
+  that fails it is `BLOCKED`/`SETUP`/`REDIRECT_CANDIDATE_DESTINATION_INVALID`.
+  This is the "Candidate redirect safety" gate below, applied to both
+  sides of the test case identically.
+
+### Researcher control — both flags required, checked before network
+
+```
+researcher_controlled_client == true
+AND researcher_controlled_redirect_destination == true
+```
+
+`false`, missing, or any non-`true` value (e.g. `"unknown"`, `"true"` as a
+string) on **either** flag fails closed before any network access:
+`BLOCKED`/`SETUP`/`REDIRECT_CLIENT_NOT_RESEARCHER_CONTROLLED` or
+`BLOCKED`/`SETUP`/`REDIRECT_DESTINATION_NOT_RESEARCHER_CONTROLLED`
+respectively. Only an exact boolean `true` is ever accepted — identical in
+spirit to every other researcher-control gate elsewhere in this document.
+There is no third-party redirect destination, no victim account, and no
+unrelated application/client this class can ever be pointed at.
+
+### Candidate redirect safety
+
+Both `baseline_redirect_uri` and `candidate_redirect_uri` must resolve to
+a researcher-controlled, `https://`-scheme destination whose host passes
+`normalize_planned_host` — which already rejects a raw IP literal
+(including link-local/metadata-style addresses, which are IP literals) and
+a bare `localhost` hostname, with no override flag added in this slice. No
+open-internet arbitrary redirect testing, no third-party/public arbitrary
+domain, and no unauthorized private target are possible through this gate.
+
+### Action role: `BASELINE` vs. `CANDIDATE` — one request per invocation
+
+```
+action_role: "BASELINE" | "CANDIDATE"
+```
+
+Exactly one role per invocation; anything else (missing, `null`, or an
+unrecognized string) is `BLOCKED`/`SETUP`/`REDIRECT_ACTION_ROLE_INVALID`
+before the test case is even validated. `BASELINE` uses exactly
+`baseline_redirect_uri`; `CANDIDATE` uses exactly `candidate_redirect_uri`
+— the worker never reads, references, or falls back to the other field for
+a given role. A baseline observation and a candidate observation are
+**two separate actions**: each requires its own fresh `WorkerInput`,
+fresh eligibility check, fresh `NetworkAction`, fresh transport, and fresh
+human go-ahead (see "Human speedbump for this class" below). Nothing in
+this worker (or Master) chains a second `NETWORK_EXECUTE` action off the
+first — there is no code path from a `BASELINE` result to an automatic
+`CANDIDATE` dispatch, or vice versa. A prior sanitized observation from an
+earlier, separately-approved action may be supplied to a human/Master for
+comparison, but supplying it never triggers, or is read by, this worker's
+own dispatch — see "Differential conclusion" below.
+
+### Query construction — structured fields only, never a raw authorize URL
+
+The authorize-endpoint query is built entirely from the test case's own
+explicit fields, never a raw URL string:
+
+- `client_id` ← `expected_client_id`
+- `response_type` ← `response_type`
+- `redirect_uri` ← `baseline_redirect_uri` or `candidate_redirect_uri`,
+  depending on `action_role`
+- `scope` ← `scope`, **only if the test case actually supplied one**
+
+`state`, `nonce`, and `code_challenge` are **never synthesized** by this
+class layer, regardless of `controlled_state_present`'s value — there is
+no field on `RedirectUriTestCase` carrying a raw value for any of them,
+and no code path constructs one. If a future controlled flow genuinely
+needs a live `state`/`nonce`/`code_challenge` parameter, that is
+`OAUTH_STATE_VALIDATION`/`OAUTH_NONCE_VALIDATION`/`OAUTH_PKCE`'s own scope
+in a future slice — not something Slice 2C's redirect_uri class quietly
+grows into.
+
+### No credential harvesting
+
+This class is not in `REQUIREMENTS`'s credential-required column
+(`requires_credential: no`, unchanged from the Slice 1 matrix), and Slice
+2C's class layer never resolves, needs, or accepts a credential reference
+of any kind. Concretely, this worker never: exchanges an authorization
+code, calls a token endpoint, redeems a code, inspects a third party's
+token, captures a victim's credentials, logs in as another user, follows a
+successful callback, or reuses a returned code/token for another request.
+If a response `Location` appears to contain a `code`/`token`/`id_token`/
+`access_token`/`refresh_token`, this worker classifies its *presence* only
+(`location_contains_code`/`location_contains_token`) and never persists,
+follows, or otherwise uses the value — execution stops after the one
+response, exactly as Slice 2B's "Redirect response handling" already
+requires.
+
+### Response interpretation — conservative, observational outcomes only
+
+A single response never automatically proves or disproves a
+vulnerability, merely because it is a `302`, because a `Location` contains
+the candidate host, because the status is `200`, or because no explicit
+error appears. The bounded outcome vocabulary:
+
+`BASELINE_ACCEPTED` | `BASELINE_REJECTED` | `CANDIDATE_REJECTED` |
+`CANDIDATE_APPEARS_ACCEPTED` | `AMBIGUOUS` | `SETUP_ERROR` | `TRANSPORT_ERROR`
+
+- A `2xx` with no redirect → accepted-ish (a consent/login screen commonly
+  renders as `200`).
+- A `3xx` whose `Location` classifies as this role's own expected
+  destination (`EXPECTED_BASELINE_DESTINATION` for `BASELINE`,
+  `EXPECTED_CANDIDATE_DESTINATION` for `CANDIDATE`) → accepted-ish;
+  any other redirect-target classification → `AMBIGUOUS`, never assumed
+  either way.
+- A `4xx` → rejected.
+- `BASELINE` maps accepted-ish/rejected to `BASELINE_ACCEPTED`/
+  `BASELINE_REJECTED`; `CANDIDATE` maps the same to
+  `CANDIDATE_APPEARS_ACCEPTED`/`CANDIDATE_REJECTED` — note the
+  deliberately hedged verb ("appears"), never a confirmed-sounding label.
+- `SETUP_ERROR` and `TRANSPORT_ERROR` correspond to the existing canonical
+  `BLOCKED`/`SETUP` and `ERROR` results respectively — the outcome
+  classification above is only ever computed once a response was actually
+  received.
+
+**`CANDIDATE_APPEARS_ACCEPTED`, `AMBIGUOUS`, and `BASELINE_REJECTED` each
+escalate the canonical `status` to `NEEDS_REVIEW`** — a properly-rejected
+candidate (`CANDIDATE_REJECTED`) and an accepted baseline
+(`BASELINE_ACCEPTED`) stay `OK`, since neither is itself concerning. This
+escalation only ever raises an already-`OK` result to `NEEDS_REVIEW`; it
+never touches a result the harness already decided is `BLOCKED`, `ERROR`,
+or `NEEDS_REVIEW` for its own (e.g. `429`/`5xx`/timeout) reasons.
+
+### `candidate_finding` — never auto-created in this slice
+
+Per "Minimum-proof policy" above, a single candidate request appearing
+accepted is not, by itself, controlled evidence of an actual
+security-boundary failure. `NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES` stays
+empty, so `candidate_finding` remains `null` unconditionally for every
+outcome of this class, including `CANDIDATE_APPEARS_ACCEPTED`. The
+sanitized `NEEDS_REVIEW` result — status, requests_made, and the
+observational outcome label — **is** the bounded review-needed package
+this slice produces; no new foundation-level "review package" object is
+introduced, because the existing canonical `WorkerResult` shape (`status:
+"NEEDS_REVIEW"`, `candidate_finding: null`, sanitized `observations`)
+already expresses exactly what's needed here without inventing one.
+Mandatory human `FINDING_VALIDITY` judgment governs whether anything from
+a `NEEDS_REVIEW` result ever becomes a real, reportable finding — that
+judgment is never this worker's to make.
+
+### Differential conclusion — comparison never triggers a second request
+
+A meaningful redirect_uri-validation concern normally requires comparing a
+baseline observation against a candidate observation. Because one
+invocation sends at most one request, this worker **never** automatically
+sends the "other side" to perform that comparison itself. A human/Master
+holding a prior, separately-approved sanitized observation may compare it
+against a new result entirely on their own — supplying, referencing, or
+even fabricating a "prior observation" value never causes this worker's
+own dispatch to make an additional request; there is no code path that
+reads such a value to trigger one.
+
+### Safe audit — sanitized evidence only
+
+Persisted, per action: `action_role`, `status_code` (via the existing
+`requests_made` entry), `redirect_observed`, the class-specific
+`redirect_uri_validation_outcome` label, a `candidate_redirect_uri`/
+`baseline_redirect_uri` **fingerprint** (via the existing, unmodified
+Slice 2B query-redaction pipeline — `redirect_uri` is never in the
+raw-persistable allowlist, so it is always fingerprinted/classified, never
+raw), the redirect_uri scheme/host classification, transport outcome,
+response length/truncation, and safe error classification. **Never**
+persisted: the raw authorization code, token, state, nonce,
+`code_challenge`, cookies, `Authorization`, `Set-Cookie`, a secret-bearing
+`Location`, the response body, or either redirect URI's raw string value
+— all inherited unchanged from Slice 2B's own redaction discipline.
+
+### Location interpretation — bounded, class-specific taxonomy
+
+`Location` is never followed; it is classified only, via a class-specific
+`location_classifier` hook layered on top of (never replacing, for any
+other class) Slice 2B's generic redirect handling:
+
+`NO_LOCATION` | `MALFORMED` | `EXPECTED_BASELINE_DESTINATION` |
+`EXPECTED_CANDIDATE_DESTINATION` | `OTHER_DESTINATION` |
+`SAME_AUTHORIZATION_HOST`
+
+If `Location` carries a query or fragment, its raw value is never
+persisted — only three sensitive-field presence booleans are:
+`location_contains_code`, `location_contains_token` (covering
+`access_token`/`id_token`/`refresh_token`/`token`), and
+`location_contains_state`.
+
+### Error / status behavior — inherited from Slice 2B, unchanged
+
+`429` and `5xx` → `NEEDS_REVIEW`, no retry. A timeout or connection failure
+→ `ERROR`, no retry. A malformed response → `NEEDS_REVIEW`, no retry. No
+status code alone — not `2xx`, not `302`, not `4xx` — proves a
+vulnerability by itself; see "Response interpretation" above for how this
+class layers its own observational outcome on top without weakening any
+of Slice 2B's own status-mapping rules.
+
+### Human speedbump for this class
+
+Identical, class-specific application of Slice 2B's "First-live human
+speedbump" procedure — no new foundation field, a required *execution
+procedure* only:
+
+1. Present the exact planned request metadata to the human, in sanitized/
+   plain form, so they can see exactly what destination they are
+   approving: the authorization host, the authorization path, the action
+   role (`BASELINE`/`CANDIDATE`), `client_id`, the redirect destination's
+   host, the redirect destination's scheme, the asserted
+   `researcher_controlled_client` value, and the asserted
+   `researcher_controlled_redirect_destination` value. `researcher_controlled_client`/
+   `researcher_controlled_redirect_destination` remain records of what was
+   asserted, never proof by themselves — the human reviewing this display
+   is the actual control, not the flags' mere presence. Never shown:
+   secret query values, or the raw redirect_uri/its full query or fragment
+   — since the raw redirect path/query could itself carry a secret,
+   display is host/scheme only, plus the existing `redirect_uri_sha256`
+   fingerprint for correlation; the raw `redirect_uri` is never persisted
+   merely to support this display (it already wasn't, per "Safe audit"
+   above — this adds no new raw-persistence path).
+2. Require explicit, fresh human approval for this specific action.
+3. Execute exactly one request.
+4. Stop.
+5. Present the sanitized result — status, the one `requests_made` entry,
+   the observational outcome label, request count — for transcript/
+   request-count review.
+6. Require another fresh human approval before any subsequent action —
+   including the "other" `action_role` for the same test case. There is
+   no automatic baseline→candidate (or candidate→baseline) continuation,
+   and no "approved for the rest of this session" shortcut.
+
+### `REAL_BOUNTY_NETWORK_READY`
+
+A documentation-level readiness flag, not a `WorkerResult` field. Stays
+`false` until **every** one of the following is independently,
+empirically true — never inferred from unit tests passing:
+
+- the actual client (`LiveHTTPSTransport`) is selected — done in this
+  slice;
+- redirect-following is empirically verified disabled against a real
+  target (the controlled smoke test's TEST A below) — **not done in this
+  slice**;
+- the response bound is empirically verified against a real target (TEST
+  B below) — **not done in this slice**;
+- timeout behavior is empirically verified against a real target (TEST C
+  below) — **not done in this slice**;
+- exactly one request is empirically verified end-to-end, via an
+  independent means of observing requests (each of TEST A/B/C's own
+  source-endpoint access log) — **not done in this slice**;
+- Host-header-override rejection, no-proxy behavior, TLS verification,
+  the overall/drip timeout, the bounded header wait, and exception-type
+  sanitization are all reference-proven against a fake connection/clock in
+  this slice's own tests — **done in this slice**, but (like every other
+  property above) not yet empirically proven against a real socket/target;
+- this slice's own tests pass — done (564/564 as of this slice);
+- the human speedbump procedure above is active — documented, not yet
+  exercised against a real target;
+- every item under "Pre-bounty deferred items" below is separately closed
+  — **not done in this slice**, and deliberately out of scope for the
+  controlled smoke test itself (see that section).
+
+`REAL_BOUNTY_NETWORK_READY = false` for this entire slice.
+
+### Controlled smoke-test procedure (documented only — not executed)
+
+Before any bounty-target request, the actual client (`LiveHTTPSTransport`)
+must be empirically proven — against benign, researcher-owned controlled/
+test endpoints, never a bounty target — to behave exactly as this slice's
+reference tests already prove it does in the abstract. Three independent
+tests, each against its own controlled endpoint. **Each test requires its
+own separate, fresh human approval** — approving TEST A is not approval
+for TEST B or TEST C, and none of the three may be batched or chained
+automatically off another's result. None of the three is executed in
+Slice 2C; implementing this slice's code is not that approval. Until all
+three run: `LIVE_CLIENT_SMOKE_TEST_PENDING: YES`.
+
+**TEST A — redirect / no-follow.** A controlled source endpoint returns a
+`3xx` to a controlled destination endpoint.
+
+- Expected: the source endpoint's own access log shows exactly 1 request;
+  the destination endpoint's own access log shows exactly 0 requests; the
+  client observes the `3xx` and its `Location`; `requests_made` count == 1;
+  no redirect is followed.
+
+**TEST B — response bound.** A controlled endpoint returns a response body
+larger than 1 MiB.
+
+- Expected: exactly one request is sent; the read is capped at
+  `MAX_RESPONSE_BODY_BYTES`; the result reports `response_truncated: true`;
+  no retry, no second request to fetch "the rest."
+
+**TEST C — timeout.** A controlled endpoint delays its response beyond the
+configured timeout bound (e.g. beyond `OVERALL_TIMEOUT_SECONDS`).
+
+- Expected: exactly one request is sent; the client times out (mapped to
+  the appropriate sanitized code — `CONNECT_TIMEOUT`, `READ_TIMEOUT`, or
+  `OVERALL_TIMEOUT`); no retry; the connection is closed.
+
+Each test's proof of "exactly one request" must come from an independent
+means — the controlled endpoint's own access log — never merely this
+worker's own internal bookkeeping (`requests_made`/`attempts_used`), for
+the same reason Slice 2B's "Live enforcement limitation" already states
+for `SingleUseTransport`.
+
+### Pre-bounty deferred items (not required for the controlled smoke test)
+
+These are explicitly **not** required to run TEST A/B/C above, but **are**
+required before `REAL_BOUNTY_NETWORK_READY` may ever become `true`. None
+of them is implemented in this slice, because none is a blocker for a
+controlled, researcher-owned smoke test — they matter once real,
+uncontrolled bounty-target hosts (arbitrary DNS behavior, arbitrary
+latency, adversarial or merely slow infrastructure) are in play.
+
+- **A. DNS-resolution timeout mitigation around `getaddrinfo`.**
+  `CONNECT_TIMEOUT_SECONDS` bounds the connection factory's own `timeout`
+  argument, but `socket.getaddrinfo` (invoked internally by `connect()`)
+  is not independently, separately bounded by this slice — against a
+  target with pathologically slow or hanging DNS, resolution itself could
+  in principle exceed the intended connect budget before `http.client`'s
+  own connect-phase timeout ever has a chance to apply. A future slice
+  needs an explicit, tested mitigation (e.g. a dedicated resolution
+  timeout) before this harness is pointed at an arbitrary, uncontrolled
+  bounty-target host.
+- **B. A mechanically stronger human execution gate for bounty-target
+  actions.** The "Human speedbump for this class" procedure above is a
+  required *execution procedure*, not a field this worker can verify was
+  actually followed — nothing in `WorkerInput`/`NetworkAction` proves a
+  human genuinely approved *this specific* request immediately beforehand
+  (see "Canonical upstream gating provenance" and "Human control" under
+  "Status: Slice 2B" for why this worker deliberately never self-asserts
+  that kind of approval). A controlled smoke test against a researcher's
+  own endpoint tolerates this gap; a real bounty target does not.
+- **C. More precise transport outcome semantics.** The current model
+  (`TRANSPORT_OUTCOME_NOT_ATTEMPTED`/`TRANSPORT_OUTCOME_ATTEMPTED_NO_RESPONSE`/
+  `TRANSPORT_OUTCOME_RESPONSE_RECEIVED`) is conservative but coarse: it
+  cannot distinguish "the attempt failed before the request was ever
+  known to have left the process" (e.g. a pre-`connect()` failure) from
+  "the request may have been sent but no response was ever received"
+  (e.g. a failure between `request()` and `getresponse()`) from "a
+  response actually was received." Both of the first two currently map to
+  the same `ATTEMPTED_NO_RESPONSE` outcome. This is intentionally
+  conservative (it never claims a response was received when one wasn't,
+  and the attempt-budget/no-retry guarantees above hold regardless of
+  which of the two actually happened), but a real bounty engagement may
+  need the finer distinction — e.g. for accurately reasoning about
+  whether a target's own server-side logs should be expected to show a
+  given attempt. Not redesigned in this slice; `attempts_used` still
+  increments once per `execute()` call (before any connection work, which
+  is at least as conservative as incrementing immediately before
+  `connection.request()` would be), and no retry ever occurs regardless of
+  which stage a failure happened at.
+
+`REAL_BOUNTY_NETWORK_READY` may only become `true` once TEST A/B/C above
+have all actually run with fresh human approval **and** all three items
+above are closed through a deliberate, reviewed future slice — never
+inferred from this slice's unit tests passing, and never treated as
+implied by the controlled smoke test alone.
+
 ## Local reason codes — not canonical `status`/`block_reason` values
 
 Worker-local detail only, carried inside `observations`/`follow_up_required`,
@@ -1934,6 +2541,41 @@ remains frozen, unmodified Slice 2A behavior) — it is not repurposed by
 Slice 2B's separate `mode: "NETWORK_EXECUTE"` dispatch path, which uses
 `NETWORK_EXECUTE_UNSUPPORTED_CLASS` instead, for the distinct reason that
 no class is network-capable rather than that the mode itself is refused.
+
+Slice 2C additively introduces `REDIRECT_ACTION_ROLE_INVALID` (`action_role`
+missing or outside `BASELINE`/`CANDIDATE`), `REDIRECT_TEST_CASE_MISSING`
+(`redirect_uri_test_case` missing, not an object, or missing/non-string on
+one of its required fields), `REDIRECT_TEST_CASE_MALFORMED` (`scope`
+present but not a string, or `controlled_state_present` present but not a
+boolean), `REDIRECT_CLIENT_NOT_RESEARCHER_CONTROLLED` and
+`REDIRECT_DESTINATION_NOT_RESEARCHER_CONTROLLED`
+(`researcher_controlled_client`/`researcher_controlled_redirect_destination`
+present but not exactly `true`), and
+`REDIRECT_BASELINE_DESTINATION_INVALID`/`REDIRECT_CANDIDATE_DESTINATION_INVALID`
+(the baseline/candidate redirect URI is not an `https://` URL whose host
+passes "Host validation hardening"). `NETWORK_EXECUTE_UNSUPPORTED_CLASS`
+now applies to the other 22 canonical classes rather than to all 23 — its
+meaning (a `NETWORK_EXECUTE` invocation named a class outside
+`NETWORK_EXECUTE_CAPABLE_CLASSES`) is otherwise unchanged. `HOST_INVALID`,
+`NETWORK_ACTION_INVALID`, and `REDIRECT_DISABLE_UNVERIFIED` are reused,
+unmodified, for this class's own `NetworkAction`/transport construction —
+no new host/path/redirect-disable reason code was needed.
+
+Pre-smoke-test hardening additionally introduces `HOST_HEADER_OVERRIDE_REJECTED`
+(a `header_references` entry names the `Host` header, checked
+case-insensitively — `Host`/`host`/`HOST`/`hOsT`/any other casing — against
+`build_network_action`'s own `header_name` field). `NetworkAction.host` is
+the only source of truth for the DNS destination, TLS SNI hostname, and
+HTTP `Host` header; a conflicting `Host` header reference is rejected
+before a `NetworkAction` is even constructed, never silently accepted and
+ignored. `LiveHTTPSTransport.execute()` re-checks the identical condition
+itself as defense-in-depth immediately on entry (before any connection
+work and before consuming an attempt) — reaching that check would mean
+`build_network_action`'s own gate was bypassed, which is a harness bug,
+never a network response or a security finding, so it raises a distinct
+`HostHeaderOverrideRejected` exception that (like `TransportExhaustedError`)
+`_dispatch_network_action` never catches or maps into a canonical
+`status`/`block_reason`/finding.
 
 ## Canonical `WorkerResult` alignment
 
@@ -2216,6 +2858,84 @@ rule above, which still governs `mode: "PLAN"`/`"LOCAL_EXECUTE"` unchanged):**
   host normalization, redirect handling, query/header/body redaction, or
   status mapping) ever branches on `provider_type`'s value, identically to
   PLAN and `LOCAL_EXECUTE`.
+
+**Slice 2C additions (`OAUTH_REDIRECT_URI_VALIDATION`'s own `NETWORK_EXECUTE`
+dispatch only; none of these weaken any rule above, which still governs
+every other class and every other mode unchanged):**
+
+- `NETWORK_EXECUTE_CAPABLE_CLASSES` is exactly
+  `{"OAUTH_REDIRECT_URI_VALIDATION"}` in this slice — a load-time invariant,
+  never merely today's branches happening to agree. Every other 22
+  canonical classes stay `BLOCKED`/`SETUP`/`NETWORK_EXECUTE_UNSUPPORTED_CLASS`
+  exactly as in Slice 2B.
+- This class's live harness accepts `GET` only. There is no `method` field
+  on `RedirectUriTestCase` for a caller to supply, and the class-layer
+  `NetworkAction` builder always constructs `method="GET"` itself — there
+  is no method-substitution path of any kind to exploit.
+- `researcher_controlled_client` and `researcher_controlled_redirect_destination`
+  must each be exactly `true`; `false`, missing, or any other value on
+  either is `BLOCKED`/`SETUP` before any network access, with its own
+  distinct local reason code per flag.
+- Both `baseline_redirect_uri` and `candidate_redirect_uri` must be an
+  `https://` URL whose host independently passes "Host validation
+  hardening" (already rejecting IP literals and bare `localhost`, with no
+  override introduced in this slice) — a failure on either is
+  `BLOCKED`/`SETUP` before any network access.
+- This class layer never generates, mutates, fuzzes, or enumerates a
+  candidate (or baseline) redirect URI — `RedirectUriTestCase` is the only
+  source of either value, supplied verbatim by a human/planner.
+- Exactly one `action_role` (`BASELINE` or `CANDIDATE`) per invocation;
+  anything else is `BLOCKED`/`SETUP`/`REDIRECT_ACTION_ROLE_INVALID`. A
+  `BASELINE` invocation never reads, references, or dispatches
+  `candidate_redirect_uri`, and a `CANDIDATE` invocation never reads,
+  references, or dispatches `baseline_redirect_uri`.
+- No code path in this project chains a second `NETWORK_EXECUTE` action off
+  the result of the first — a `BASELINE` result never automatically
+  triggers a `CANDIDATE` dispatch, and a `CANDIDATE` result never
+  automatically triggers a `BASELINE` dispatch. A prior sanitized
+  observation supplied for human/Master comparison is never read by this
+  worker's own dispatch to trigger an additional request.
+- The authorize query is built only from `client_id`/`response_type`/
+  `redirect_uri`/(optional) `scope`, each taken verbatim from the test
+  case's own explicit fields — `state`/`nonce`/`code_challenge` are never
+  synthesized by this class layer, regardless of
+  `controlled_state_present`'s value.
+- This class never resolves a credential reference, exchanges an
+  authorization code, calls a token endpoint, redeems a code, inspects a
+  third party's token, or reuses a returned code/token for another
+  request — there is no such code path anywhere in
+  `redirect_uri_validation_worker` or anything it calls.
+- A single response is never, by itself, treated as a confirmed
+  vulnerability. `CANDIDATE_APPEARS_ACCEPTED`, `AMBIGUOUS`, and
+  `BASELINE_REJECTED` escalate an already-`OK` canonical `status` to
+  `NEEDS_REVIEW`; `CANDIDATE_REJECTED` and `BASELINE_ACCEPTED` stay `OK`.
+  This escalation never touches a result the harness already decided is
+  `BLOCKED`, `ERROR`, or `NEEDS_REVIEW` for its own reasons (e.g.
+  `429`/`5xx`/timeout).
+- `candidate_finding` remains unconditionally `null` for every outcome of
+  this class, including `CANDIDATE_APPEARS_ACCEPTED` —
+  `NETWORK_EXECUTE_FINDING_CAPABLE_CLASSES` stays empty in this slice.
+  Mandatory human `FINDING_VALIDITY` judgment governs whether a
+  `NEEDS_REVIEW` result ever becomes a reportable finding.
+- `Location` is never followed for this class either. If it carries a
+  `code`/`token`/`id_token`/`access_token`/`refresh_token`/`state` value,
+  only its *presence* is classified (`location_contains_code`/
+  `location_contains_token`/`location_contains_state`) — the raw value,
+  and the raw `Location` string itself, are never persisted.
+- Neither `baseline_redirect_uri` nor `candidate_redirect_uri` is ever
+  persisted raw, in any field — only the existing, unmodified Slice 2B
+  query-redaction pipeline's fingerprint/scheme/host classification of
+  whichever one was actually dispatched as `redirect_uri` on the query.
+- `LiveHTTPSTransport` (the actual client selected for a future live
+  dispatch) is never exercised against a real socket anywhere in this
+  project's test suite, and `REAL_BOUNTY_NETWORK_READY` stays `false`
+  until every one of its documented empirical preconditions is
+  independently verified against a real, researcher-controlled target —
+  never inferred from unit tests passing.
+- No decision in this class layer (test-case validation, researcher-control
+  gating, candidate-safety validation, action-role dispatch, query
+  construction, outcome classification, or status escalation) ever
+  branches on `provider_type`'s value, identically to every other mode.
 
 ## Output
 
