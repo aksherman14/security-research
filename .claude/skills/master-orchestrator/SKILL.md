@@ -884,6 +884,21 @@ invented object. For each selected test:
   Also confirm `execution_status == "PLANNED"` here, not merely a passing
   hash — a genuinely-minted `CANDIDATE` that never actually cleared Phase 7
   must still never dispatch.
+  - **A second, separate hash layer within this same check (H1 pre-dispatch
+    trust diagnostic fix).** `phase8_predispatch_verify_candidate` recomputes
+    not only `candidate_provenance_hash` above but also `phase7_decision_hash`
+    (`verify_phase7_decision`, `references/contracts.md` "Candidate
+    provenance") — proof that the current `execution_status` is the genuine,
+    unaltered output of a real canonical Phase 7 invocation for this exact
+    candidate, not a value hand-set to `PLANNED` afterward on an otherwise
+    validly Planner-provenanced entry. Both hashes must pass, in that order,
+    before the `execution_status == "PLANNED"` check above is even reached.
+    In the reference implementation this entire check — both hashes and the
+    status check — now runs mechanically inside `build_worker_input()` itself
+    (`tests/test_api_authorization_integration.py`) as part of constructing
+    the `WorkerInput`, not as a separate call you make just beforehand: there
+    is no standalone, skippable verification step left in front of
+    construction for an ordinary Planner-derived candidate.
   - **What this does and does not protect.** `candidate_provenance_hash`
     covers the `planned_tests` entry itself — not the full `WorkerInput` you
     are about to construct from it. Three other live-dispatch dimensions

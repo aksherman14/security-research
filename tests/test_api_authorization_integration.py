@@ -492,13 +492,60 @@ def plan_tests(program_context: dict, scope_verdicts: dict, specs: list[dict]) -
     return candidates
 
 
+def phase7_setup_checks(environment_ok: bool = True, applicable: bool = True,
+                         stopping_condition: str = "") -> str | None:
+    """The Phase-7-owned setup/applicability/stopping-condition sub-checks
+    (master-orchestrator/SKILL.md Phase 7, step 3: "required environment
+    exists, applicable to detected technology, ... has a defined stopping
+    condition"), factored out into exactly one place so that
+    gate_candidate_to_planned() (below) and the canonical, provenance-aware
+    phase7_accept_candidate() (tests/test_attack_surface_planner.py) share a
+    single algorithm for this portion of Phase 7 instead of each
+    re-implementing it independently (H1 Master-sequencing-diagnostic fix:
+    this is the specific gap that diagnostic found -- two functions each
+    capable of independently deciding PLANNED, only one of which enforced
+    these checks at all). Checked in the order Phase 7 step 3 lists them.
+    Returns None when every sub-check clears (caller may proceed to
+    PLANNED), else the blocking execution_status string.
+
+    Deliberately does NOT check rate/automation restrictions: master-
+    orchestrator/SKILL.md's Phase 7 text mentions them in the same sentence,
+    but the only existing executable ownership of ongoing rate/cadence
+    enforcement anywhere in this project is rate-limit-cadence-governor,
+    which is explicitly a Phase-8 pre-dispatch component, not Phase 7 --
+    inventing a second, different, Phase-7-owned rate check here with no
+    existing contract/test backing it would be scope creep beyond the gap
+    this fix closes, not a faithful reconstruction of one that already
+    exists."""
+    if not environment_ok:
+        return "BLOCKED_SETUP"
+    if not applicable:
+        return "SKIPPED_NOT_APPLICABLE"
+    if not stopping_condition:
+        return "BLOCKED_INFORMATION"
+    return None
+
+
 def gate_candidate_to_planned(candidate: dict, environment_ok: bool = True,
                                stopping_condition: str = "") -> dict:
-    """Reference of Master Orchestrator Phase 7: the ONLY gate from
-    CANDIDATE to PLANNED/BLOCKED_RULES/SKIPPED_RULE/SKIPPED_SCOPE.
+    """Reference of Master Orchestrator Phase 7's scope/rule/setup checks.
     scope_status is checked first and unconditionally -- a DENY (or
     UNCERTAIN, which stays SKIPPED_SCOPE per invariant #3) can never be
-    overridden by a favorable rule_permission_status (invariant #1)."""
+    overridden by a favorable rule_permission_status (invariant #1).
+
+    H1 Master-sequencing-diagnostic fix: this function is a backward-
+    compatible, PROVENANCE-BLIND partial Phase 7 check, retained only for
+    this file's own pre-existing callers, which operate on fresh
+    plan_tests() output directly and never claim to have verified
+    candidate_provenance_hash. It shares its setup/applicability/stopping-
+    condition logic with the canonical, complete Phase 7 gate via
+    phase7_setup_checks() (above) -- there is exactly one algorithm for that
+    portion, never two independent ones. **This function's PLANNED result is
+    NOT the authoritative Phase 7 verdict for any real, live-dispatch
+    decision** -- tests/test_attack_surface_planner.py's
+    phase7_accept_candidate() is the only function whose PLANNED result may
+    be trusted for that, since it is the only one that also verifies
+    candidate_provenance_hash before ever reaching these checks."""
     c = dict(candidate)
     if c["scope_status"] != "ALLOW":
         c["execution_status"] = "SKIPPED_SCOPE"
@@ -509,21 +556,100 @@ def gate_candidate_to_planned(candidate: dict, environment_ok: bool = True,
     if c["rule_permission_status"] == "NOT_ESTABLISHED":
         c["execution_status"] = "BLOCKED_RULES"
         return c
-    if not environment_ok:
-        c["execution_status"] = "BLOCKED_SETUP"
-        return c
-    if not stopping_condition:
-        c["execution_status"] = "BLOCKED_INFORMATION"
-        return c
-    c["execution_status"] = "PLANNED"
+    blocked = phase7_setup_checks(environment_ok=environment_ok, stopping_condition=stopping_condition)
+    c["execution_status"] = blocked if blocked is not None else "PLANNED"
     return c
+
+
+class Phase8VerificationRefused(Exception):
+    """Raised by build_worker_input() (H1 P1 fix: Phase 8 WorkerInput
+    boundary) when an ordinary, Planner-derived planned_test fails
+    mechanical Phase 8 pre-dispatch verification. No WorkerInput is
+    constructed -- the caller receives this exception instead of a dict,
+    so a forgotten/skipped Phase 8 call can no longer silently produce a
+    dispatch-eligible WorkerInput. `reason` is exactly one of
+    phase8_predispatch_verify_candidate()'s own reason strings
+    (tests/test_attack_surface_planner.py)."""
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _is_phase8_exempt_candidate(planned_test: dict) -> bool:
+    """The ONLY legitimate Phase-8-exempt category (master-orchestrator/
+    SKILL.md Phase 7's hard rule, source (b); contracts.md "Candidate
+    provenance"): Master's own direct construction of an Endpoint Discovery
+    REQUEST / GraphQL Discovery ACTIVE candidate, which never passes through
+    attack-surface-planner and is instead "gated by that worker's own
+    preflight, not this [candidate-provenance] mechanism." Both of these
+    are documents' own words, not an invented heuristic:
+
+    1. `vulnerability_class == ""` -- both contracts.md and
+       master-orchestrator/SKILL.md name this exact value, verbatim, as
+       source (b)'s structural marker (never a paraphrase or a caller-
+       supplied `exempt: true` boolean this function invented).
+    2. No `candidate_provenance_hash` key at all -- a source-(b) candidate
+       never went through attack-surface-planner's `mint_candidate_provenance`
+       step, so it structurally cannot carry this key, present or absent
+       being the tell. This second condition is what stops the obvious
+       spoof the H1 fix specifically guards against: taking a genuine
+       ordinary (source (a)) candidate -- which DOES carry
+       `candidate_provenance_hash` from its real Planner mint -- and simply
+       blanking its `vulnerability_class` field to "" to masquerade as
+       source (b). That candidate still carries the tell-tale key from its
+       genuine origin, so it is correctly classified NOT exempt here and
+       falls through to the phase8_predispatch_verify_candidate() call
+       below, which then correctly refuses it (PROVENANCE_MISMATCH_RETURN_
+       TO_PLANNING) because clearing vulnerability_class invalidates the
+       hash `mint_candidate_provenance` originally computed over it.
+
+    Residual, documented limitation (same class as contracts.md's "Human-
+    origin authentication -- reviewed, not solved"): this cannot detect a
+    caller that deletes EVERY Planner-provenance field (not just
+    vulnerability_class) before calling build_worker_input -- a candidate
+    stripped that thoroughly is structurally indistinguishable from a
+    genuine source-(b) construction, because no unforgeable, secret-keyed
+    proof of "never went through Planner" exists anywhere in this project.
+    That is Master-itself-in-bad-faith fabrication, the same standing,
+    accepted residual risk already documented for candidate/decision
+    provenance generally -- not the caller-discipline gap this specific fix
+    closes (a genuine candidate reaching build_worker_input with its real
+    Planner-minted fields intact but Phase 8 simply never having been
+    invoked)."""
+    return (planned_test.get("vulnerability_class") == ""
+            and "candidate_provenance_hash" not in planned_test)
 
 
 def build_worker_input(*, job_id, planned_test, program_context, environment,
                         human_checkpoint, stopping_condition) -> dict:
     """Reference of Master Orchestrator's Phase 8 WorkerInput construction:
     http_method is copied verbatim from the planned_tests entry, never
-    inferred from objective/target prose."""
+    inferred from objective/target prose.
+
+    H1 P1 fix (Phase 8 WorkerInput boundary): for every ORDINARY
+    (Planner-derived) `planned_test` -- i.e. every candidate that is not
+    Phase-8-exempt per `_is_phase8_exempt_candidate` above -- this function
+    now itself mechanically calls
+    `phase8_predispatch_verify_candidate()` (tests/test_attack_surface_planner.py)
+    before constructing anything, and raises `Phase8VerificationRefused`
+    (returning no WorkerInput at all) on any failure. This makes Phase 8
+    verification a property of build_worker_input() itself, never something
+    a caller can forget: a caller can no longer reach dispatch-eligible
+    WorkerInput construction merely by skipping an earlier, separate call
+    to phase8_predispatch_verify_candidate() -- there is no such separate
+    call left to skip for the property this function now enforces. This is
+    NOT satisfied by a bare caller-supplied boolean (e.g. a hypothetical
+    `phase8_verified=True` kwarg): the actual verification -- recomputing
+    both candidate_provenance_hash and phase7_decision_hash from
+    `planned_test`'s own current fields -- is performed here, every call,
+    against data this function itself owns; a caller cannot self-certify a
+    favorable result by asserting one."""
+    if not _is_phase8_exempt_candidate(planned_test):
+        from test_attack_surface_planner import phase8_predispatch_verify_candidate
+        phase8_ok, phase8_reason = phase8_predispatch_verify_candidate(planned_test)
+        if not phase8_ok:
+            raise Phase8VerificationRefused(phase8_reason)
     rules = program_context["rules"]
     return {
         "job_id": job_id,
@@ -633,8 +759,23 @@ def run_full_pipeline(*, raw_program, target_asset, candidate_spec,
         "credentials_reference": "env:INTEGRATION_TEST_CREDS",
     }
     environment_ok = bool(environment["controlled_accounts"])
-    gated = gate_candidate_to_planned(candidate, environment_ok=environment_ok,
-                                       stopping_condition=stopping_condition)
+    # H1 P1 fix (Phase 8 WorkerInput boundary): build_worker_input() below
+    # now mechanically requires genuine Phase 7 candidate + decision
+    # provenance for every ordinary (non-exempt) candidate -- this pipeline's
+    # own api-authorization-testing candidates are exactly that ordinary
+    # case, so it must produce a genuinely mint_candidate_provenance/
+    # mint_phase7_decision-backed `gated`, not the provenance-blind
+    # gate_candidate_to_planned() this file used before. Behavior is
+    # otherwise identical: mint_phase7_decision computes its verdict via the
+    # same phase7_setup_checks() algorithm gate_candidate_to_planned() used,
+    # applicable=True matching gate_candidate_to_planned()'s own implicit
+    # default -- every existing assertion below sees the same
+    # execution_status it always did.
+    from test_attack_surface_planner import mint_candidate_provenance, mint_phase7_decision
+    gated = mint_phase7_decision(
+        mint_candidate_provenance(candidate), environment_ok=environment_ok,
+        applicable=True, stopping_condition=stopping_condition,
+    )
 
     worker_selected = None
     worker_input = None

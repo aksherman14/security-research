@@ -61,7 +61,7 @@ from test_workflow_mapper_worker import (  # noqa: E402
 )
 from test_attack_surface_planner import (  # noqa: E402
     mint_candidate_provenance, verify_candidate_provenance,
-    phase7_accept_candidate, phase8_predispatch_verify_candidate,
+    phase7_accept_candidate, mint_phase7_decision, phase8_predispatch_verify_candidate,
 )
 from test_human_control_foundation import (  # noqa: E402
     HUMAN_DECISION_CHANNEL, create_decision_request, transition_decision,
@@ -630,14 +630,30 @@ def run() -> int:
 
     # === Phase 8 pre-dispatch provenance re-verification (Fix 2) ===
     print("\n-- assertion 9: post-Phase-7 candidate tampering is rejected before dispatch --")
-    ok_planned = dict(real_bola, execution_status="PLANNED")
-    check("assertion 9 (control): the genuine, untampered PLANNED candidate passes "
-          "the Phase 8 pre-dispatch check",
+    # H1 pre-dispatch trust diagnostic fix: ok_planned must carry a genuine
+    # Phase 7 DECISION proof (mint_phase7_decision), not merely a hand-set
+    # execution_status string -- the latter is exactly the forged pattern
+    # that diagnostic proved Phase 8 must reject (see that file's own
+    # Q13-Q21 for the full adversarial coverage; this file only needs the
+    # control case + one tamper case to stay honest about what it claims).
+    ok_planned = mint_phase7_decision(real_bola, environment_ok=True, applicable=True,
+                                       stopping_condition="stop after one response")
+    check("assertion 9 (control): the genuine, untampered PLANNED candidate, with a "
+          "genuine Phase 7 decision proof, passes the Phase 8 pre-dispatch check",
           phase8_predispatch_verify_candidate(ok_planned) == (True, ""))
     tampered_planned = dict(ok_planned, component="/api/v1/admin/users/{userId}")
     check("assertion 9: a candidate whose component/target was mutated after Phase 7 "
           "is refused before simulated Phase 8 dispatch",
           phase8_predispatch_verify_candidate(tampered_planned)[0] is False)
+    forged_planned = dict(
+        mint_phase7_decision(real_bola, environment_ok=False,
+                              stopping_condition="stop after one response"),
+        execution_status="PLANNED")  # genuine BLOCKED_SETUP decision, manually forged afterward
+    check("assertion 9b (H1 pre-dispatch trust diagnostic fix): a candidate whose "
+          "genuine Phase 7 decision was BLOCKED_SETUP, with execution_status "
+          "manually overwritten to PLANNED afterward, is refused before simulated "
+          "Phase 8 dispatch -- the exact bypass that diagnostic demonstrated",
+          phase8_predispatch_verify_candidate(forged_planned)[0] is False)
 
     # === SIMULATED/LOCAL dispatch only -- no network, no real worker call ===
     dispatch_ok, dispatch_reason = phase8_predispatch_verify_candidate(ok_planned)

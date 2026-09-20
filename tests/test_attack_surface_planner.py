@@ -39,6 +39,9 @@ from test_routing_consistency import (  # noqa: E402
     NON_CANONICAL_OAUTH_PARAPHRASES,
     PROHIBITED_TECHNIQUES,
 )
+from test_api_authorization_integration import (  # noqa: E402
+    phase7_setup_checks, gate_candidate_to_planned,
+)
 
 ROUTING_TABLE = parse_routing_table(CONTRACTS.read_text())
 
@@ -62,7 +65,21 @@ ROUTING_TABLE = parse_routing_table(CONTRACTS.read_text())
 # does not weaken this check: Master already owns that transition
 # exclusively (invariant #16), and nothing about a candidate's identity/
 # classification is affected by which execution_status it currently holds.
-_CANDIDATE_HASH_EXCLUDED_FIELDS = {"candidate_provenance_hash", "execution_status"}
+#
+# The four phase7_* fields (H1 pre-dispatch trust diagnostic fix) are
+# excluded for the identical reason, one level later: they are added by
+# mint_phase7_decision() AFTER candidate_provenance_hash already exists, to
+# record the Phase 7 decision itself -- they are Phase-7-decision concerns,
+# never Planner-identity concerns, so including them here would make
+# candidate_provenance_hash spuriously invalidate the instant Phase 7 records
+# its own decision, for the same reason execution_status is excluded. Their
+# own integrity is separately, independently covered by
+# canonical_phase7_decision_hash/verify_phase7_decision, never by this hash.
+_CANDIDATE_HASH_EXCLUDED_FIELDS = {
+    "candidate_provenance_hash", "execution_status",
+    "phase7_environment_ok", "phase7_applicable", "phase7_stopping_condition",
+    "phase7_decision_hash",
+}
 
 
 def canonical_candidate_hash(candidate: dict) -> str:
@@ -106,14 +123,46 @@ def verify_candidate_provenance(candidate) -> bool:
     return canonical_candidate_hash(candidate) == recorded
 
 
-def phase7_accept_candidate(candidate: dict) -> str:
-    """Reference encoding of master-orchestrator/SKILL.md's Phase 7 gate,
-    including the Fix 3/Fix 5 hard rule: a candidate that does not
-    independently verify as attack-surface-planner-derived is refused
-    before scope/rule checks are even consulted -- regardless of how
-    correct those fields look. Returns exactly one of:
-    REFUSED_NO_LEGITIMATE_ORIGIN | SKIPPED_SCOPE | SKIPPED_RULE |
-    BLOCKED_RULES | PLANNED. (Endpoint Discovery REQUEST / GraphQL
+def phase7_accept_candidate(candidate: dict, environment_ok: bool | None = None,
+                             applicable: bool | None = None,
+                             stopping_condition: str | None = None) -> str:
+    """THE single canonical, complete Phase 7 gate (master-orchestrator/
+    SKILL.md's Phase 7), including the Fix 3/Fix 5 hard rule: a candidate
+    that does not independently verify as attack-surface-planner-derived is
+    refused before scope/rule checks are even consulted -- regardless of how
+    correct those fields look.
+
+    H1 Master-sequencing-diagnostic fix: this function used to stop at
+    scope/rule, silently omitting Phase 7 step 3's own documented
+    environment/applicability/stopping-condition checks entirely (it had no
+    parameter through which to even receive those signals) -- a genuinely
+    minted, ALLOW+PERMITTED candidate with no established environment and no
+    stopping condition reached PLANNED here while the OTHER, separate,
+    provenance-blind reference (gate_candidate_to_planned(),
+    tests/test_api_authorization_integration.py) correctly blocked the
+    identical candidate. That was two competing definitions of "Phase 7
+    passed." This function now also performs those checks -- sharing the
+    exact same algorithm as gate_candidate_to_planned() via
+    phase7_setup_checks() (tests/test_api_authorization_integration.py), so
+    there is exactly one implementation of that logic, never two -- making
+    this the ONLY function whose PLANNED result may be trusted as the
+    authoritative Phase 7 verdict for a real, live-dispatch decision.
+
+    environment_ok/applicable/stopping_condition default to None, meaning
+    "the caller supplied no setup signal at all" -- every pre-existing
+    caller of this function (this file's own PLANNED assertions, predating
+    this fix) passes only `candidate` and is completely unaffected,
+    continuing to reach PLANNED exactly as before once scope+rule clear.
+    Once a caller supplies ANY one of the three, the fail-closed
+    phase7_setup_checks() enforcement below is genuinely applied: a missing/
+    failed setup check on an otherwise PERMITTED+ALLOW+provenance-valid
+    candidate returns BLOCKED_SETUP/SKIPPED_NOT_APPLICABLE/
+    BLOCKED_INFORMATION, never PLANNED, no matter how favorable
+    scope/rule/provenance look.
+
+    Returns exactly one of: REFUSED_NO_LEGITIMATE_ORIGIN | SKIPPED_SCOPE |
+    SKIPPED_RULE | BLOCKED_RULES | BLOCKED_SETUP | SKIPPED_NOT_APPLICABLE |
+    BLOCKED_INFORMATION | PLANNED. (Endpoint Discovery REQUEST / GraphQL
     Discovery ACTIVE candidates -- master-orchestrator/SKILL.md's other
     documented exception -- are Master's own direct construction by design
     and are gated by their own worker's preflight, not this function; this
@@ -127,9 +176,116 @@ def phase7_accept_candidate(candidate: dict) -> str:
         return "SKIPPED_RULE"
     if rule_status == "NOT_ESTABLISHED":
         return "BLOCKED_RULES"
-    if rule_status == "PERMITTED":
-        return "PLANNED"
-    return "REFUSED_NO_LEGITIMATE_ORIGIN"  # unrecognized rule_permission_status -- fail closed
+    if rule_status != "PERMITTED":
+        return "REFUSED_NO_LEGITIMATE_ORIGIN"  # unrecognized rule_permission_status -- fail closed
+    if environment_ok is None and applicable is None and stopping_condition is None:
+        return "PLANNED"  # no setup signal supplied -- pre-existing behavior, unchanged
+    blocked = phase7_setup_checks(
+        environment_ok=True if environment_ok is None else environment_ok,
+        applicable=True if applicable is None else applicable,
+        stopping_condition="unspecified" if stopping_condition is None else stopping_condition,
+    )
+    return blocked if blocked is not None else "PLANNED"
+
+
+# ---------------------------------------------------------------------------
+# Phase 7 DECISION provenance (H1 pre-dispatch trust diagnostic fix).
+#
+# Distinct from, and additional to, candidate PROVENANCE above.
+# CANDIDATE (Planner) provenance proves a candidate's identity/classification
+# fields genuinely came from attack-surface-planner, unmutated -- it says
+# nothing about whether the candidate's CURRENT execution_status is the
+# result of a genuine Phase 7 decision, because execution_status is
+# deliberately excluded from canonical_candidate_hash (so Phase 7 can
+# legitimately transition it). The pre-dispatch trust diagnostic proved that
+# same exclusion lets a candidate canonical Phase 7 actually BLOCKED have
+# execution_status hand-edited to PLANNED and pass every check that only
+# looks at candidate provenance. This section closes that gap with a SECOND,
+# separate hash binding exactly the Phase-7-owned decision: which candidate
+# it was made for (via candidate_provenance_hash -- so a decision proof
+# cannot be grafted onto a different candidate, see verify_phase7_decision),
+# the exact scope/rule/setup inputs Phase 7 actually consulted, and the
+# exact resulting execution_status. Same hashing convention as
+# canonical_candidate_hash/canonical_decision_hash (test_human_control_
+# foundation.py) -- not a new one.
+# ---------------------------------------------------------------------------
+
+_PHASE7_DECISION_HASH_FIELDS = (
+    "candidate_provenance_hash", "scope_status", "rule_permission_status",
+    "phase7_environment_ok", "phase7_applicable", "phase7_stopping_condition",
+    "execution_status",
+)
+
+
+def canonical_phase7_decision_hash(candidate: dict) -> str:
+    """Deterministic SHA-256 over exactly the fields a Phase 7 decision
+    binds (module note above) -- an INCLUSION list, not an exclusion one,
+    because most of a candidate's fields (asset, component, http_method,
+    rationale, evidence_references, ...) are Planner-identity concerns
+    already covered by candidate_provenance_hash, never Phase-7 decision
+    concerns; hashing them here too would be exactly the "blindly hash
+    unrelated fields" mistake to avoid. candidate_provenance_hash is
+    included as an input specifically so this hash is bound to one
+    candidate's identity and cannot be copied onto a different one with a
+    different provenance hash (test R, below)."""
+    projection = {k: candidate.get(k) for k in _PHASE7_DECISION_HASH_FIELDS}
+    canonical_json = json.dumps(projection, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+
+
+def mint_phase7_decision(candidate: dict, environment_ok: bool | None = None,
+                          applicable: bool | None = None,
+                          stopping_condition: str | None = None) -> dict:
+    """THE one function that legitimately produces Phase 7 decision
+    provenance -- the only way to obtain a candidate whose execution_status
+    phase8_predispatch_verify_candidate() (below) will accept as PLANNED.
+    Calls phase7_accept_candidate() -- the one and only place the actual
+    verdict LOGIC lives -- to compute the verdict; a caller cannot self-
+    certify a favorable decision by constructing these fields directly,
+    since the verdict itself is always genuinely recomputed here, never
+    accepted as a caller-supplied value.
+
+    Returns a NEW dict: the candidate's own fields, with execution_status
+    set to the genuine verdict, plus phase7_environment_ok/phase7_applicable/
+    phase7_stopping_condition (the exact inputs just consulted, persisted so
+    Phase 8 can later recompute this same hash and detect if any of them --
+    or the resulting execution_status -- changed afterward) and
+    phase7_decision_hash. Never mutates the input candidate. Safe to call on
+    a candidate whose Phase 7 verdict is NOT PLANNED too -- the resulting
+    object still carries a valid, verifiable proof of exactly that
+    (non-PLANNED) decision; phase8_predispatch_verify_candidate's own
+    separate execution_status == PLANNED check is what actually gates
+    dispatch eligibility on the verdict value."""
+    verdict = phase7_accept_candidate(candidate, environment_ok=environment_ok,
+                                       applicable=applicable,
+                                       stopping_condition=stopping_condition)
+    decided = dict(candidate)
+    decided["execution_status"] = verdict
+    decided["phase7_environment_ok"] = environment_ok
+    decided["phase7_applicable"] = applicable
+    decided["phase7_stopping_condition"] = stopping_condition
+    decided["phase7_decision_hash"] = canonical_phase7_decision_hash(decided)
+    return decided
+
+
+def verify_phase7_decision(candidate) -> bool:
+    """The one mechanical check Phase 8 (below) performs to prove a
+    candidate's execution_status came from a genuine Phase 7 decision, not
+    merely that the candidate originated from Planner: recompute
+    canonical_phase7_decision_hash from the candidate's own CURRENT fields
+    and compare to the stored phase7_decision_hash. An absent, non-string,
+    or mismatched hash means verification fails -- never accept a
+    candidate's execution_status on the strength of its own claimed value,
+    exactly like verify_candidate_provenance does for Planner origin. Since
+    execution_status itself is one of the bound fields, changing it after
+    minting (the exact diagnosed bypass) invalidates this hash even though
+    it leaves candidate_provenance_hash untouched."""
+    if not isinstance(candidate, dict):
+        return False
+    recorded = candidate.get("phase7_decision_hash")
+    if not recorded or not isinstance(recorded, str):
+        return False
+    return canonical_phase7_decision_hash(candidate) == recorded
 
 
 # ---------------------------------------------------------------------------
@@ -145,23 +301,44 @@ def phase7_accept_candidate(candidate: dict) -> str:
 # rule_permission_status, rationale, evidence_references, all included by
 # construction, no new per-field logic needed) is mechanically re-run
 # immediately before dispatch, with its own fail-closed verdict.
+#
+# H1 pre-dispatch trust diagnostic fix: that alone was proven insufficient --
+# it never verified WHY execution_status currently says PLANNED, only that
+# saying so didn't disturb the OTHER (Planner-identity) fields. This now also
+# requires verify_phase7_decision() to hold, closing the gap without
+# weakening anything Fix 2 already checked.
 # ---------------------------------------------------------------------------
 
 def phase8_predispatch_verify_candidate(candidate: dict) -> tuple[bool, str]:
     """The one mechanical check immediately before Phase 8 dispatch
     construction (master-orchestrator/SKILL.md's Phase 8 pre-dispatch gate).
-    Returns (True, "") only when the candidate's provenance still recomputes
-    cleanly AND it is still execution_status == PLANNED. On ANY mismatch --
-    whether the candidate was tampered after Phase 7, its hash is missing/
-    malformed, or a hash was copied from a different candidate entirely --
-    this fails closed: (False, reason). The caller (Master) must NOT dispatch
-    and must NOT auto-re-mint a replacement hash for this candidate itself
-    (Master cannot legitimately call mint_candidate_provenance -- only
-    attack-surface-planner may); the only valid response is returning the
-    candidate to Phase 7 (or further back, to Phase 5 re-planning) for a
-    fresh, genuine mint."""
+    Returns (True, "") only when ALL of: (1) the candidate's Planner-identity
+    provenance still recomputes cleanly (verify_candidate_provenance), (2)
+    its Phase 7 DECISION provenance still recomputes cleanly
+    (verify_phase7_decision -- proving the current execution_status is the
+    genuine result of a real canonical Phase 7 invocation for THIS
+    candidate, never a hand-edited string on an otherwise legitimately-
+    Planner-derived object), and (3) that decision's own resulting
+    execution_status is PLANNED. Checked in that order: (2) runs before (3)
+    deliberately, so a candidate with no Phase-7 decision proof at all is
+    refused for that reason specifically, never mistaken for one that
+    genuinely went through Phase 7 and was correctly left at a non-PLANNED
+    status.
+
+    On ANY mismatch -- whether the candidate was tampered after Phase 7, a
+    hash is missing/malformed, a hash was copied from a different candidate
+    entirely, or execution_status was changed after a genuine but
+    unfavorable Phase 7 decision -- this fails closed: (False, reason). The
+    caller (Master) must NOT dispatch and must NOT auto-re-mint a
+    replacement hash for this candidate itself (Master cannot legitimately
+    call mint_candidate_provenance or mint_phase7_decision as if it were
+    attack-surface-planner/Phase 7 itself); the only valid response is
+    returning the candidate to Phase 7 (or further back, to Phase 5
+    re-planning) for a fresh, genuine mint and decision."""
     if not verify_candidate_provenance(candidate):
         return False, "PROVENANCE_MISMATCH_RETURN_TO_PLANNING"
+    if not verify_phase7_decision(candidate):
+        return False, "PHASE7_DECISION_PROOF_MISSING_OR_INVALID"
     if candidate.get("execution_status") != "PLANNED":
         return False, "NOT_PLANNED"
     return True, ""
@@ -564,6 +741,43 @@ def run() -> int:
           "(ALLOW + PERMITTED, real hash)",
           phase7_accept_candidate(minted) == "PLANNED")
 
+    # -- P7a-e. H1 Master-sequencing-diagnostic regression: the original bug
+    # was that phase7_accept_candidate had NO way to even ask about
+    # environment/applicability/stopping-condition, so a genuinely minted
+    # ALLOW+PERMITTED candidate reached PLANNED regardless of whether Phase
+    # 6 setup had actually happened. These prove that gap is closed on the
+    # now-canonical function itself, not merely on the separate,
+    # provenance-blind gate_candidate_to_planned().
+    check("P7a. environment_ok=False on an otherwise fully valid candidate -> "
+          "BLOCKED_SETUP, never PLANNED (the exact Master-test finding)",
+          phase7_accept_candidate(minted, environment_ok=False,
+                                   stopping_condition="stop after one response") == "BLOCKED_SETUP")
+    check("P7b. environment_ok=True but stopping_condition missing -> "
+          "BLOCKED_INFORMATION, never PLANNED",
+          phase7_accept_candidate(minted, environment_ok=True, stopping_condition="") == "BLOCKED_INFORMATION")
+    check("P7c. applicable=False (not applicable to detected technology) -> "
+          "SKIPPED_NOT_APPLICABLE, never PLANNED",
+          phase7_accept_candidate(minted, environment_ok=True, applicable=False,
+                                   stopping_condition="stop after one response") == "SKIPPED_NOT_APPLICABLE")
+    check("P7d. every Phase-7-owned prerequisite satisfied (provenance, scope, rule, "
+          "environment, applicability, stopping condition) -> PLANNED",
+          phase7_accept_candidate(minted, environment_ok=True, applicable=True,
+                                   stopping_condition="stop after one response") == "PLANNED")
+    check("P7e. environment/setup success can never compensate for invalid provenance -- "
+          "a tampered candidate stays refused regardless of favorable setup signals",
+          phase7_accept_candidate(dict(minted, component="/api/v1/admin"),
+                                   environment_ok=True, applicable=True,
+                                   stopping_condition="stop after one response")
+          == "REFUSED_NO_LEGITIMATE_ORIGIN")
+    check("P7f. gate_candidate_to_planned() and phase7_accept_candidate() now share "
+          "one algorithm for the setup checks -- both correctly block the identical "
+          "under-provisioned candidate the same way (no more competing definitions "
+          "of 'Phase 7 passed')",
+          gate_candidate_to_planned(minted, environment_ok=False,
+                                     stopping_condition="stop after one response")["execution_status"]
+          == "BLOCKED_SETUP" == phase7_accept_candidate(
+              minted, environment_ok=False, stopping_condition="stop after one response"))
+
     tampered_scope = dict(minted, scope_status="DENY")  # tampered post-mint, hash not recomputed
     check("P8. tampering scope_status after minting (without re-minting) fails the recompute check",
           verify_candidate_provenance(tampered_scope) is False
@@ -616,9 +830,17 @@ def run() -> int:
     # -- Q. Phase 8 pre-dispatch provenance re-verification (Fix 2) --
     print("\n-- Q. Phase 8 re-verifies candidate provenance immediately before dispatch --")
 
-    planned = mint_candidate_provenance(dict(base_candidate, execution_status="PLANNED"))
-    check("Q1. a genuinely minted, unchanged, PLANNED candidate passes the "
-          "Phase 8 pre-dispatch check",
+    # H1 pre-dispatch trust diagnostic fix: `planned` must now come from a
+    # genuine mint_phase7_decision() call (real environment_ok/applicable/
+    # stopping_condition consulted, real verdict recomputed) -- hand-setting
+    # execution_status="PLANNED" the old way is now exactly the forged
+    # pattern Q13-Q18 below prove Phase 8 rejects.
+    planned = mint_phase7_decision(
+        mint_candidate_provenance(base_candidate),
+        environment_ok=True, applicable=True, stopping_condition="stop after one response")
+    check("Q1. a genuinely minted, unchanged, PLANNED candidate (real Phase 7 "
+          "decision proof, not a hand-set string) passes the Phase 8 "
+          "pre-dispatch check",
           phase8_predispatch_verify_candidate(planned) == (True, ""))
 
     q_target_changed = dict(planned, asset="attacker-controlled.example.test")
@@ -662,10 +884,11 @@ def run() -> int:
               f"never coerced or truthiness-checked",
               phase8_predispatch_verify_candidate(q_malformed)[0] is False)
 
-    other_candidate = mint_candidate_provenance(dict(
-        base_candidate, test_id="planner-derived-2", asset="other-asset.example.test",
-        component="/api/v1/other", execution_status="PLANNED",
-    ))
+    other_candidate = mint_phase7_decision(
+        mint_candidate_provenance(dict(
+            base_candidate, test_id="planner-derived-2", asset="other-asset.example.test",
+            component="/api/v1/other")),
+        environment_ok=True, applicable=True, stopping_condition="stop after one response")
     q_copied_hash = dict(planned, candidate_provenance_hash=other_candidate["candidate_provenance_hash"])
     check("Q10. a real, validly-minted hash copied from a DIFFERENT candidate "
           "does not validate this one -- fails closed (copying a whole valid "
@@ -673,17 +896,124 @@ def run() -> int:
           "candidate, which is a different, non-attack, scenario)",
           phase8_predispatch_verify_candidate(q_copied_hash)[0] is False)
 
-    q_still_candidate = mint_candidate_provenance(base_candidate)  # never promoted past Phase 7
-    check("Q11. a genuinely minted but still-CANDIDATE (never PLANNED) entry "
-          "is refused at Phase 8 dispatch -- provenance alone is not enough, "
-          "it must also have actually cleared Phase 7",
-          phase8_predispatch_verify_candidate(q_still_candidate) == (False, "NOT_PLANNED"))
+    q_still_candidate = mint_candidate_provenance(base_candidate)  # never went through Phase 7 at all
+    check("Q11. a genuinely minted but still-CANDIDATE (never PLANNED, and never "
+          "even given a Phase 7 decision proof) entry is refused at Phase 8 "
+          "dispatch -- provenance alone is not enough, it must also carry a "
+          "genuine Phase 7 decision (H1 fix: reason is now the more precise "
+          "PHASE7_DECISION_PROOF_MISSING_OR_INVALID, not NOT_PLANNED, since "
+          "this candidate has no Phase 7 decision proof at all to even reach "
+          "the execution_status check)",
+          phase8_predispatch_verify_candidate(q_still_candidate) ==
+          (False, "PHASE7_DECISION_PROOF_MISSING_OR_INVALID"))
 
     q_rationale_tampered = dict(planned, rationale="unrelated rationale never reviewed")
     check("Q12. rationale/evidence_references text tampered after Phase 7 also "
           "fails closed -- the new Skills 14-16 provenance fields are covered "
           "by the same hash, not a carve-out",
           phase8_predispatch_verify_candidate(q_rationale_tampered)[0] is False)
+
+    # -- Q13-Q21. H1 pre-dispatch trust diagnostic fix: the original P0 and
+    # its adversarial variants. Each proves a candidate that did NOT
+    # legitimately receive PLANNED from canonical Phase 7 (or whose Phase 7
+    # decision was tampered with afterward) is now rejected at Phase 8.
+    print("\n-- Q13-21. Phase 7 DECISION provenance closes the pre-dispatch trust gap --")
+
+    env_fail_decision = mint_phase7_decision(
+        mint_candidate_provenance(base_candidate),
+        environment_ok=False, applicable=True, stopping_condition="stop after one response")
+    check("Q13. canonical Phase 7 decision is genuinely BLOCKED_SETUP "
+          "(environment_ok=False)", env_fail_decision["execution_status"] == "BLOCKED_SETUP")
+    q13_forged = dict(env_fail_decision, execution_status="PLANNED")  # decision hash NOT recomputed
+    check("Q13. ORIGINAL P0 REGRESSION: manually overwriting execution_status to "
+          "PLANNED after a genuine BLOCKED_SETUP decision is rejected at Phase 8 "
+          "-- the primary acceptance test for this fix",
+          phase8_predispatch_verify_candidate(q13_forged) ==
+          (False, "PHASE7_DECISION_PROOF_MISSING_OR_INVALID"))
+
+    info_fail_decision = mint_phase7_decision(
+        mint_candidate_provenance(base_candidate),
+        environment_ok=True, applicable=True, stopping_condition="")
+    check("Q14. canonical Phase 7 decision is genuinely BLOCKED_INFORMATION "
+          "(missing stopping_condition)", info_fail_decision["execution_status"] == "BLOCKED_INFORMATION")
+    q14_forged = dict(info_fail_decision, execution_status="PLANNED")
+    check("Q14. BLOCKED_INFORMATION -> manually forged PLANNED is rejected at Phase 8",
+          phase8_predispatch_verify_candidate(q14_forged)[0] is False)
+
+    napplicable_decision = mint_phase7_decision(
+        mint_candidate_provenance(base_candidate),
+        environment_ok=True, applicable=False, stopping_condition="stop after one response")
+    check("Q15. canonical Phase 7 decision is genuinely SKIPPED_NOT_APPLICABLE "
+          "(applicable=False)", napplicable_decision["execution_status"] == "SKIPPED_NOT_APPLICABLE")
+    q15_forged = dict(napplicable_decision, execution_status="PLANNED")
+    check("Q15. SKIPPED_NOT_APPLICABLE -> manually forged PLANNED is rejected at Phase 8",
+          phase8_predispatch_verify_candidate(q15_forged)[0] is False)
+
+    check("Q16. a genuine, valid canonical Phase 7 PLANNED decision (control) "
+          "is accepted at Phase 8", phase8_predispatch_verify_candidate(planned) == (True, ""))
+
+    valid_provenance_no_phase7 = mint_candidate_provenance(base_candidate)
+    valid_provenance_no_phase7_forged = dict(valid_provenance_no_phase7, execution_status="PLANNED")
+    check("Q17. valid Planner provenance but NO Phase 7 decision proof at all, "
+          "execution_status manually set to PLANNED -- rejected at Phase 8 "
+          "(proves Phase 8 verifies Phase 7 actually ran, not merely that the "
+          "candidate originated from Planner)",
+          phase8_predispatch_verify_candidate(valid_provenance_no_phase7_forged) ==
+          (False, "PHASE7_DECISION_PROOF_MISSING_OR_INVALID"))
+
+    for malformed_decision_hash in [None, 12345, [], {}, ""]:
+        q18_corrupted = dict(planned, phase7_decision_hash=malformed_decision_hash)
+        check(f"Q18. corrupted Phase 7 decision proof ({malformed_decision_hash!r}) "
+              f"fails closed, never coerced or truthiness-checked",
+              phase8_predispatch_verify_candidate(q18_corrupted)[0] is False)
+
+    q19_copied_decision = dict(other_candidate, phase7_decision_hash=planned["phase7_decision_hash"],
+                                phase7_environment_ok=planned["phase7_environment_ok"],
+                                phase7_applicable=planned["phase7_applicable"],
+                                phase7_stopping_condition=planned["phase7_stopping_condition"],
+                                execution_status=planned["execution_status"])
+    check("Q19. a Phase 7 decision proof genuinely minted for a DIFFERENT candidate "
+          "(different candidate_provenance_hash) does not validate this one, even "
+          "with its recorded inputs/verdict also copied over -- fails closed "
+          "(candidate_provenance_hash is itself one of the bound inputs, so this "
+          "candidate's OWN, different, provenance hash makes the grafted decision "
+          "hash recompute to something else)",
+          phase8_predispatch_verify_candidate(q19_copied_decision)[0] is False)
+
+    q20_input_changed = dict(planned, phase7_environment_ok=False)  # only the recorded input flipped
+    check("Q20. a Phase-7-owned input (environment_ok) changed on the candidate "
+          "after the decision was minted, execution_status left at PLANNED -- "
+          "fails closed even though execution_status itself was never touched",
+          phase8_predispatch_verify_candidate(q20_input_changed)[0] is False)
+
+    # -- Q21. Self-certification: prove an arbitrary caller cannot obtain a
+    # favorable Phase 7 decision proof merely by constructing fields that
+    # look favorable -- the verdict is always genuinely recomputed by
+    # phase7_accept_candidate() inside mint_phase7_decision(), never taken
+    # from the caller.
+    hand_typed_decision = dict(
+        mint_candidate_provenance(dict(base_candidate, scope_status="DENY")),  # would NOT be PLANNED
+        execution_status="PLANNED", phase7_environment_ok=True, phase7_applicable=True,
+        phase7_stopping_condition="stop after one response",
+    )
+    hand_typed_decision["phase7_decision_hash"] = canonical_phase7_decision_hash(hand_typed_decision)
+    check("Q21. SELF-CERTIFICATION LIMITATION: hand-computing phase7_decision_hash "
+          "over self-declared favorable fields (never calling phase7_accept_candidate) "
+          "produces a hash that PASSES verify_phase7_decision's own recompute -- "
+          "the hash function has no way to distinguish this from a genuine call, "
+          "since everything here is a public, callable test helper, not a "
+          "privileged/sealed minting service. This is a real architectural "
+          "limitation of this reference implementation, stated explicitly rather "
+          "than claiming stronger security than it provides.",
+          verify_phase7_decision(hand_typed_decision) is True)
+    check("Q21b. ...but mint_phase7_decision() itself -- the one legitimate, "
+          "documented path -- NEVER produces this outcome: calling it for real "
+          "on the same DENY-scoped candidate genuinely recomputes SKIPPED_SCOPE, "
+          "never PLANNED, regardless of what fields a caller hoped for",
+          mint_phase7_decision(mint_candidate_provenance(dict(base_candidate, scope_status="DENY")),
+                                environment_ok=True, applicable=True,
+                                stopping_condition="stop after one response")["execution_status"]
+          == "SKIPPED_SCOPE")
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

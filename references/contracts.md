@@ -339,6 +339,84 @@ here to `planned_tests` output:
   candidate-provenance check applies specifically to the
   `attack-surface-planner`-derived path.
 
+**Phase 7 decision provenance (H1 pre-dispatch trust diagnostic fix) — a
+second, separate layer from Planner provenance above.**
+`candidate_provenance_hash` proves a candidate's identity/origin came from
+`attack-surface-planner`; it says nothing about *why* `execution_status`
+currently reads `PLANNED` — `execution_status` is deliberately excluded
+from that hash so Phase 7 can legitimately set it, but that same exclusion
+means nothing stopped a `planned_tests` entry canonical Phase 7 actually
+left `BLOCKED_SETUP`/`BLOCKED_INFORMATION`/`SKIPPED_NOT_APPLICABLE` from
+being hand-edited back to `PLANNED` afterward while
+`candidate_provenance_hash` still recomputed cleanly. `phase7_decision_hash`
+closes this:
+
+- It is a deterministic SHA-256 over exactly the fields a Phase 7 decision
+  binds: `candidate_provenance_hash` (so a decision proof cannot be grafted
+  onto a different candidate), `scope_status`, `rule_permission_status`,
+  `phase7_environment_ok`, `phase7_applicable`, `phase7_stopping_condition`,
+  and the resulting `execution_status` itself.
+- The one function that legitimately produces it is `mint_phase7_decision`
+  (`tests/test_attack_surface_planner.py`), which computes the verdict by
+  calling `phase7_accept_candidate` — the one and only place the actual
+  verdict logic lives — never accepting a caller-supplied verdict as fact.
+- `verify_phase7_decision` (same file) recomputes this hash from a
+  candidate's own current fields and compares. An absent, non-string, or
+  mismatched hash fails verification, exactly like `verify_candidate_
+  provenance` above.
+- Planner provenance and Phase-7 decision provenance are independently
+  verified and neither substitutes for the other: a candidate can hold
+  valid Planner provenance and still fail decision provenance (e.g.
+  hand-edited back to `PLANNED` after a genuine non-`PLANNED` verdict, or
+  never decided by Phase 7 at all) — canonical Phase 7 remains the sole
+  owner of the authoritative candidate verdict; this hash only lets Phase 8
+  later prove that verdict is what it is currently looking at.
+
+**Phase 8 verifies both provenance layers
+(`phase8_predispatch_verify_candidate`, `tests/test_attack_surface_planner.py`)
+for every ordinary Planner-derived candidate**, in this order, immediately
+before dispatch construction: (1) `verify_candidate_provenance`; (2)
+`verify_phase7_decision` — checked before the status check below
+specifically so a candidate with no decision proof at all is refused for
+that reason, never mistaken for one Phase 7 genuinely evaluated and
+correctly left non-`PLANNED`; (3) `execution_status == "PLANNED"`. Failing
+any of these fails closed; the candidate must return to Phase 7 (or Phase
+5) for a fresh, genuine mint — never repaired by minting a replacement hash
+outside `attack-surface-planner`/Phase 7 themselves.
+
+**`build_worker_input()` mechanically performs and requires this
+verification (H1 P1 remediation) — it is not satisfied by caller
+discipline alone.** For every ordinary Planner-derived candidate,
+`build_worker_input()` (`tests/test_api_authorization_integration.py`)
+itself invokes `phase8_predispatch_verify_candidate()` before constructing
+anything, and raises `Phase8VerificationRefused` — no `WorkerInput` is
+constructed — on any failure. Phase 8 verification is therefore a property
+of `WorkerInput` construction itself: there is no separate, standalone
+`phase8_predispatch_verify_candidate()` call left in front of it for a
+caller to forget, because construction performs the check itself, every
+call, recomputing both hashes from the candidate's own current fields.
+**Ordinary Planner-derived candidates cannot rely on caller discipline
+alone to skip Phase 8.**
+
+The one documented exemption is unchanged and equally narrow: a candidate
+with `vulnerability_class == ""` **and** no `candidate_provenance_hash` key
+at all (structurally, Master's own direct construction of an Endpoint
+Discovery `REQUEST` / GraphQL Discovery `ACTIVE` candidate, which never
+passed through `mint_candidate_provenance`) skips this mechanical check and
+is gated by that worker's own preflight instead. This exemption test is
+structural, not an authenticated or unforgeable signal — it defeats the one
+caller-discipline gap this fix closes (blanking `vulnerability_class` alone
+on a genuine ordinary candidate does not grant exemption, because its
+still-present `candidate_provenance_hash` now mismatches), but it cannot
+detect a caller that strips *every* Planner-provenance field before calling
+`build_worker_input()`, which is then structurally indistinguishable from a
+genuine exempt candidate. That is the same standing, accepted class of
+limitation already documented above for `candidate_provenance_hash`: these
+are public, callable reference functions and deterministic hashes, not a
+sealed, privileged minting service. They deterministically reject
+accidental or careless tampering; they do not stop Master itself, in bad
+faith, deliberately reimplementing the same logic by hand.
+
 `http_method` is `""` (not tied to one specific HTTP request) or exactly one
 of `GET|HEAD|OPTIONS|POST|PUT|PATCH|DELETE` — the single method this
 candidate would use, if it's a specific request-level test. Attack-Surface
