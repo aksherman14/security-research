@@ -49,11 +49,50 @@ allows:
   `prohibited_testing`** (invariant #16: absence of a prohibition is not
   permission). If a testing category is not addressed either way, leave it
   out of both lists and record it in `metadata.notes` as unaddressed (e.g.
-  "program is silent on GraphQL introspection testing"). The one exception
-  is a program that states its own affirmative default in plain language
-  ("all testing not listed below as prohibited is permitted") — that
-  sentence is itself an explicit permitted-testing rule, so record it as
-  such with its own `rule_reference`, distinct from silence.
+  "program is silent on GraphQL introspection testing").
+
+  **`rules.authorization_model.policy_mode`** (Rules + Scope Semantics
+  Hardening) is how the "affirmative default" exception above is now
+  formalized — read `contracts.md`'s "Technique permission resolution"
+  section in full before populating it. Determine exactly one of:
+  - **`GENERAL_AUTHORIZATION_WITH_EXCEPTIONS`** — the program's own text
+    affirmatively authorizes security testing/research broadly and then
+    separately carves out prohibitions (e.g. "we authorize good-faith
+    testing of in-scope assets... the following is prohibited: ..."). Set
+    `general_authorization_evidence` to the actual sentence establishing
+    the open-world grant. **General Safe Harbor legal-non-prosecution
+    language alone ("we will not bring legal action for good-faith
+    research") is never sufficient by itself** — that answers whether the
+    researcher is protected from legal action, not whether a specific
+    testing technique is authorized; only set this mode when the text
+    contains an actual testing-authorization statement, not merely a
+    won't-sue statement. These are frequently adjacent in the same
+    paragraph and easy to conflate — read carefully.
+  - **`EXPLICIT_ALLOWLIST`** — the program's text states or clearly implies
+    that only enumerated techniques are authorized ("only the following
+    testing techniques are permitted: ...").
+  - **`UNRESOLVED`** — the text does not clearly establish either of the
+    above (e.g. the program "welcomes vulnerability reports" without ever
+    authorizing testing activity itself, or the language is genuinely
+    ambiguous). **This is the required default whenever you are not
+    confident which of the other two applies — never guess.** Set
+    `mode_provenance` to explain why neither other mode was clearly
+    supported.
+  Always set `mode_provenance` explaining your reasoning, regardless of
+  which mode you chose — an unexplained mode value is worth no more than
+  `UNRESOLVED` to a downstream reader. This field, and
+  `general_authorization_evidence`, are the only mechanism by which an
+  unenumerated category can ever become `PERMITTED` downstream
+  (`resolve_technique_permission`, `contracts.md`) — you are not granting
+  permission yourself by setting this field, only recording what the text
+  says so the canonical resolution function can apply it consistently.
+
+  **`eligibility` (below) must never inform `permitted_testing`,
+  `prohibited_testing`, or `authorization_model` in either direction.** A
+  vulnerability class the program lists as bounty-eligible (or explicitly
+  ineligible) is a statement about reward/reportability, never about
+  whether testing for it is authorized — record it only under
+  `eligibility`, never let it leak into `rules`.
 - **eligibility**: eligible/ineligible vulnerability classes, duplicate
   policy, severity requirements
 - **environment**: any test accounts/orgs/resources the program itself

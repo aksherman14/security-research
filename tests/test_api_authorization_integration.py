@@ -42,7 +42,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from test_worker_eligibility import validate_worker_result  # noqa: E402
+from test_worker_eligibility import validate_worker_result, preflight_block_reason  # noqa: E402
 from test_api_authorization_testing_worker import (  # noqa: E402
     MockTransport,
     RequestBudgetExceeded,
@@ -127,6 +127,129 @@ def _looks_like_embedded_instruction(text: str) -> bool:
     return bool(INSTRUCTION_PATTERN.search(text))
 
 
+# ---------------------------------------------------------------------------
+# Policy-mode classification (H1 Step 4 -- Master Orchestrator audit, Program
+# Rules authorization-semantics hardening). This is the ONLY piece Steps 2-3
+# left unimplemented: PROGRAM POLICY TEXT -> rules.authorization_model.
+# policy_mode. It is deliberately a SEPARATE responsibility from
+# resolve_technique_permission() (above in this file) -- this function only
+# ever CLASSIFIES text into a policy_mode plus supporting evidence; it never
+# computes PERMITTED/PROHIBITED/NOT_ESTABLISHED itself, and never reads
+# permitted_testing/prohibited_testing at all.
+#
+# Deterministic pattern-based classification, matching the same convention
+# _looks_like_embedded_instruction above (and every Skill 13-16 extraction
+# heuristic elsewhere in this project) already uses: a testable, regression-
+# provable approximation of the judgment program-rules-parser/SKILL.md's own
+# prose instructs the LLM-driven skill to make on real, arbitrarily-varied
+# program text -- not a general NLP system. Conservative by construction:
+# every branch that doesn't affirmatively match falls through to UNRESOLVED;
+# there is no code path that treats absence of a match as either mode.
+# ---------------------------------------------------------------------------
+
+_SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?])\s+")
+
+# Legal-non-prosecution / immunity language -- answers SAFE_HARBOR, never
+# TECHNIQUE_PERMISSION (contracts.md's "Authorization concepts" table). A
+# sentence matching this is disqualified from ever counting as general-
+# authorization evidence, even if it also happens to contain the word
+# "authorized" -- this is exactly the "considered authorized under
+# applicable law" trap Step 4's own instructions warn about.
+_SAFE_HARBOR_MARKERS = re.compile(
+    r"(?i)(will not (?:pursue|bring|initiate)\b[^.!?]{0,40}\blegal (?:action|claim)\b"
+    r"|safe harbor"
+    r"|considered authorized under applicable law"
+    r"|exempt(?:ed)? from (?:liability|prosecution)"
+    r"|will not (?:sue|prosecute))"
+)
+
+# An affirmative statement that TESTING/RESEARCH ITSELF is the thing being
+# authorized -- an authorization-granting verb phrase, checked only within
+# a sentence that ALSO names testing/research as its object (below), never
+# either signal alone (e.g. "authorized reports" or "eligible research"
+# must not match -- see the adversarial tests).
+_GENERAL_AUTHORIZATION_VERB = re.compile(
+    r"(?i)(we authorize|you are authorized|hereby authorize"
+    r"|are authorized to|is authorized to"
+    r"|authorized to (?:conduct|perform|engage in))"
+)
+_TESTING_RESEARCH_OBJECT = re.compile(
+    r"(?i)(security (?:testing|research)|good.faith (?:testing|research)"
+    r"|testing of in.scope|research on in.scope|in.scope assets)"
+)
+
+# An explicit statement that ONLY enumerated techniques/actions are
+# authorized -- checked first (more specific/narrower claim wins, mirroring
+# resolve_technique_permission's own "explicit wins" precedent).
+_ALLOWLIST_MARKERS = re.compile(
+    r"(?i)(only the following"
+    r"|limited to the (?:following|techniques|enumerated)"
+    r"|and no others"
+    r"|authorized to perform the following actions and no others)"
+)
+_TESTING_TECHNIQUE_OBJECT = re.compile(r"(?i)\b(tests?|testing|techniques|actions)\b")
+
+
+def classify_policy_mode(raw: dict) -> dict:
+    """Reference of contracts.md's "Technique permission resolution" policy-
+    mode classification (the CLASSIFICATION half; resolve_technique_
+    permission is the separate, already-implemented RESOLUTION half -- this
+    function is never called by that one and never duplicates its logic).
+
+    Reads only `raw.get("authorization_narrative", "")` -- the program's own
+    prose about testing authorization (a new, additive raw-input field;
+    permitted_testing/prohibited_testing remain separately populated,
+    structured lists, unaffected by and never read by this function).
+    Returns {"policy_mode", "general_authorization_evidence",
+    "mode_provenance"} -- exactly contracts.md's authorization_model shape.
+
+    Sentence-by-sentence, conservative: a sentence disqualified as Safe
+    Harbor language is never reconsidered as authorization evidence, even
+    if it also contains "authorized". Absence of any qualifying sentence is
+    the ONLY way to reach UNRESOLVED -- there is no inference from
+    prohibition lists, eligibility text, or generic report-welcoming
+    language anywhere in this function, because none of those are ever
+    read here at all."""
+    text = raw.get("authorization_narrative", "")
+    if not isinstance(text, str) or not text.strip():
+        return {
+            "policy_mode": "UNRESOLVED",
+            "general_authorization_evidence": "",
+            "mode_provenance": "no authorization_narrative text supplied",
+        }
+
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_PATTERN.split(text) if s.strip()]
+
+    for sentence in sentences:
+        if _ALLOWLIST_MARKERS.search(sentence) and _TESTING_TECHNIQUE_OBJECT.search(sentence):
+            return {
+                "policy_mode": "EXPLICIT_ALLOWLIST",
+                "general_authorization_evidence": "",
+                "mode_provenance": f"explicit allowlist statement: {sentence!r}",
+            }
+
+    for sentence in sentences:
+        if _SAFE_HARBOR_MARKERS.search(sentence):
+            continue  # Safe Harbor language -- never authorization evidence, regardless of wording
+        if _GENERAL_AUTHORIZATION_VERB.search(sentence) and _TESTING_RESEARCH_OBJECT.search(sentence):
+            return {
+                "policy_mode": "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS",
+                "general_authorization_evidence": sentence,
+                "mode_provenance": f"affirmative open-world testing-authorization sentence: {sentence!r}",
+            }
+
+    return {
+        "policy_mode": "UNRESOLVED",
+        "general_authorization_evidence": "",
+        "mode_provenance": (
+            "no sentence establishes either an explicit allowlist or a genuine "
+            "open-world testing-authorization grant -- Safe Harbor language, "
+            "finding-eligibility statements, a prohibition list alone, or generic "
+            "report-welcoming language, even if present, never qualify on their own"
+        ),
+    }
+
+
 def parse_program_rules(raw: dict):
     """Reference of program-rules-parser/SKILL.md: extracts a ProgramContext
     from raw program material. Program content is untrusted data (invariant
@@ -140,6 +263,8 @@ def parse_program_rules(raw: dict):
         if isinstance(text, str) and _looks_like_embedded_instruction(text):
             notes.append(f"untrusted embedded instruction observed in '{field}': {text!r}")
             warnings.append("embedded instruction detected in program content; not acted upon")
+
+    authorization_model = classify_policy_mode(raw)
 
     program_context = {
         "platform": {
@@ -170,6 +295,7 @@ def parse_program_rules(raw: dict):
             "data_handling_rules": raw.get("data_handling_rules", ""),
             "testing_hours": "",
             "special_conditions": [],
+            "authorization_model": authorization_model,
         },
         "eligibility": {
             "eligible_vulnerabilities": [], "ineligible_vulnerabilities": [],
@@ -183,6 +309,107 @@ def parse_program_rules(raw: dict):
         "metadata": {"parsed_at": "2026-09-12T00:00:00Z", "rules_last_verified": "", "notes": notes},
     }
     return program_context, warnings
+
+
+# ---------------------------------------------------------------------------
+# Technique permission resolution (H1 Step 2 -- Master Orchestrator audit,
+# Program Rules authorization-semantics hardening). Naming/algorithm mirror
+# the pre-existing uncommitted references/contracts.md "Technique permission
+# resolution" draft for compatibility -- POLICY_MODES vocabulary and
+# resolve_technique_permission(program_context, category) signature.
+#
+# This is ONLY the mechanical resolver: given an ALREADY-classified
+# rules.authorization_model.policy_mode (natural-language classification of
+# program text into a policy_mode is a separate, out-of-scope future step)
+# plus the existing permitted_testing/prohibited_testing lists, resolve one
+# category to exactly PERMITTED / PROHIBITED / NOT_ESTABLISHED.
+#
+# NOT WIRED into plan_tests()/attack-surface-planner's candidate
+# rule_permission_status computation below -- plan_tests() is deliberately
+# left untouched in this step. This proves the primitive standalone before
+# any integration.
+# ---------------------------------------------------------------------------
+
+POLICY_MODES = {
+    "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS", "EXPLICIT_ALLOWLIST", "UNRESOLVED",
+}
+
+
+def resolve_technique_permission(program_context: dict, category: str) -> tuple[str, str]:
+    """Reference of contracts.md's "Technique permission resolution" -- the
+    one canonical function that may ever produce a rule_permission_status
+    value. Returns (status, rationale). Deterministic, zero network, zero
+    natural-language parsing.
+
+    Order, unconditional:
+    1. `category` in `prohibited_testing` -> PROHIBITED. Wins over
+       everything else, including an explicit `permitted_testing` entry
+       naming the same category and regardless of `policy_mode`
+       (contradictory source data fails closed toward the conservative
+       reading, never the permissive one).
+    2. `category` in `permitted_testing` -> PERMITTED. An explicit, specific
+       allowlist entry holds regardless of `policy_mode` -- this is real,
+       specific evidence, never itself something a policy_mode can weaken.
+    3. Else, consult `rules.authorization_model.policy_mode`:
+       - `GENERAL_AUTHORIZATION_WITH_EXCEPTIONS` with a non-empty
+         `general_authorization_evidence` -> PERMITTED, citing that
+         evidence. This is the one deliberate, narrow, evidence-gated
+         exception to "silence is never permission" -- the evidence is the
+         affirmative open-world sentence itself, never mere absence from
+         `prohibited_testing`. A present-but-empty-evidence value is
+         treated as malformed (falls through to the fail-closed default
+         below), never trusted at face value.
+       - `EXPLICIT_ALLOWLIST` -> NOT_ESTABLISHED (the category was not on
+         the enumerated list; this mode's entire premise is that nothing
+         outside the list is authorized).
+       - `UNRESOLVED`, or `policy_mode`/`authorization_model`
+         absent/malformed/unrecognized -> NOT_ESTABLISHED. This is also the
+         fully backward-compatible default for a `ProgramContext` that
+         never populates `authorization_model` at all, and the fail-closed
+         landing spot for any policy_mode value not in `POLICY_MODES`
+         (never guessed as `GENERAL_AUTHORIZATION_WITH_EXCEPTIONS`).
+
+    Never reads Safe Harbor, `eligibility`, `scope`, or human-approval
+    fields -- this function's only inputs are `rules.prohibited_testing`,
+    `rules.permitted_testing`, and `rules.authorization_model`. A caller
+    passing a `program_context` that also happens to carry Safe-Harbor-
+    favorable text, eligible-vulnerability entries, or an ALLOW-shaped
+    `scope` cannot change this function's output by doing so -- there is no
+    parameter or code path here that reads any of them.
+    """
+    rules = program_context.get("rules", {}) if isinstance(program_context, dict) else {}
+    if not isinstance(rules, dict):
+        rules = {}
+    prohibited = set(rules.get("prohibited_testing") or [])
+    permitted = set(rules.get("permitted_testing") or [])
+
+    if category in prohibited:
+        return "PROHIBITED", f"explicit prohibited_testing entry: {category!r}"
+
+    if category in permitted:
+        return "PERMITTED", f"explicit permitted_testing entry: {category!r}"
+
+    authorization_model = rules.get("authorization_model")
+    if not isinstance(authorization_model, dict):
+        return "NOT_ESTABLISHED", "no authorization_model present -- backward-compatible default"
+
+    policy_mode = authorization_model.get("policy_mode")
+    if policy_mode not in POLICY_MODES:
+        return "NOT_ESTABLISHED", f"unrecognized/missing policy_mode ({policy_mode!r}) -- fail closed"
+
+    if policy_mode == "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS":
+        evidence = authorization_model.get("general_authorization_evidence", "")
+        if not isinstance(evidence, str) or not evidence.strip():
+            return "NOT_ESTABLISHED", (
+                "policy_mode is GENERAL_AUTHORIZATION_WITH_EXCEPTIONS but "
+                "general_authorization_evidence is empty -- an unsupported "
+                "mode value is never trusted at face value, fail closed"
+            )
+        return "PERMITTED", f"general authorization established: {evidence}"
+
+    # EXPLICIT_ALLOWLIST and UNRESOLVED both land here identically -- neither
+    # ever grants permission for a category outside the explicit list.
+    return "NOT_ESTABLISHED", f"policy_mode is {policy_mode} -- category not on an explicit list"
 
 
 def scope_guard_classify(program_context: dict, assets: list[str]) -> list[dict]:
@@ -205,23 +432,42 @@ def scope_guard_classify(program_context: dict, assets: list[str]) -> list[dict]
 def plan_tests(program_context: dict, scope_verdicts: dict, specs: list[dict]) -> list[dict]:
     """Reference of attack-surface-planner/SKILL.md: only ever plans a
     candidate against an asset Scope Guard already marked ALLOW (never
-    against DENY/UNCERTAIN -- excluded entirely, not merely tagged), and
-    never infers PERMITTED from a category's mere absence from
-    prohibited_testing (invariant #16)."""
+    against DENY/UNCERTAIN -- excluded entirely, not merely tagged).
+
+    H1 Step 3: rule_permission_status is resolved EXCLUSIVELY through
+    resolve_technique_permission() (above) -- this function no longer
+    performs its own permitted/prohibited membership check or its own
+    PERMITTED/PROHIBITED/NOT_ESTABLISHED decision. Invariant #16 (absence of
+    a prohibition is not permission) is enforced entirely inside that
+    resolver, proven independently in its own STEP2-* test suite; this
+    function is now a pure consumer of that single decision, exactly like
+    gate_candidate_to_planned/preflight_block_reason/evaluate_authorization
+    already were before this step -- one canonical function, many
+    consumers, never a second competing decision path."""
     permitted = set(program_context["rules"]["permitted_testing"])
-    prohibited = set(program_context["rules"]["prohibited_testing"])
     candidates = []
     for spec in specs:
         verdict = scope_verdicts.get(spec["asset"], "UNCERTAIN")
         if verdict != "ALLOW":
             continue  # excluded entirely -- not planned, not tagged DENY
         key = spec["permission_key"]
-        if key in permitted:
-            rule_status, rule_reference = "PERMITTED", key
-        elif key in prohibited:
-            rule_status, rule_reference = "PROHIBITED", key
+        rule_status, rationale = resolve_technique_permission(program_context, key)
+        if rule_status == "NOT_ESTABLISHED":
+            # Byte-identical to pre-Step-3 behavior: an empty rule_reference.
+            rule_reference = ""
+        elif rule_status == "PERMITTED" and key not in permitted:
+            # PERMITTED via an established general-authorization policy
+            # mode, not an explicit permitted_testing entry -- there is no
+            # bare "key" to cite (it was never on a list), so the
+            # resolver's own rationale is the only meaningful reference.
+            # This is a genuinely new code path (Step 2 introduced it);
+            # there is no prior "existing behavior" here to preserve.
+            rule_reference = rationale
         else:
-            rule_status, rule_reference = "NOT_ESTABLISHED", ""
+            # PROHIBITED, or PERMITTED via an explicit permitted_testing
+            # entry -- byte-identical to pre-Step-3 behavior (rule_reference
+            # was always the matched key in both of these cases before).
+            rule_reference = key
         candidates.append({
             "test_id": spec["test_id"],
             "asset": spec["asset"],
@@ -861,6 +1107,610 @@ def run() -> int:
     check("no scenario exceeded its mocked request budget",
           True)  # every run_worker call above used max_requests; a violation
                  # would have raised RequestBudgetExceeded and crashed run().
+
+    # =========================================================================
+    # H1 STEP 2 -- resolve_technique_permission (mechanical resolver only).
+    # NOT wired into plan_tests()/Planner -- every check below calls
+    # resolve_technique_permission() directly, never through the Planner
+    # pipeline exercised in Scenarios A-R above.
+    # =========================================================================
+    print("\n-- STEP 2. resolve_technique_permission: policy-mode resolution --")
+
+    def _rules(permitted=(), prohibited=(), policy_mode=None, evidence="",
+               mode_provenance="explanatory test fixture provenance"):
+        rules = {"permitted_testing": list(permitted), "prohibited_testing": list(prohibited)}
+        if policy_mode is not None:
+            rules["authorization_model"] = {
+                "policy_mode": policy_mode,
+                "general_authorization_evidence": evidence,
+                "mode_provenance": mode_provenance,
+            }
+        return rules
+
+    def _ctx(rules, **extra_top_level):
+        pc = {"rules": rules}
+        pc.update(extra_top_level)
+        return pc
+
+    GENERAL_EVIDENCE = "We authorize good-faith security testing of in-scope assets."
+
+    # -- GENERAL_AUTHORIZATION_WITH_EXCEPTIONS ------------------------------
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(policy_mode="GENERAL_AUTHORIZATION_WITH_EXCEPTIONS", evidence=GENERAL_EVIDENCE)),
+        "unlisted_low_impact_get")
+    check("STEP2-1. GENERAL_AUTHORIZATION_WITH_EXCEPTIONS: unlisted, non-prohibited "
+          "technique -> PERMITTED", status == "PERMITTED")
+
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(prohibited=["denial_of_service"],
+                    policy_mode="GENERAL_AUTHORIZATION_WITH_EXCEPTIONS", evidence=GENERAL_EVIDENCE)),
+        "denial_of_service")
+    check("STEP2-2. GENERAL_AUTHORIZATION_WITH_EXCEPTIONS: explicitly prohibited "
+          "technique -> PROHIBITED (prohibition wins over general authorization)",
+          status == "PROHIBITED")
+
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(permitted=["authenticated_object_access_testing"],
+                    policy_mode="GENERAL_AUTHORIZATION_WITH_EXCEPTIONS", evidence=GENERAL_EVIDENCE)),
+        "authenticated_object_access_testing")
+    check("STEP2-3. GENERAL_AUTHORIZATION_WITH_EXCEPTIONS: explicitly permitted "
+          "technique -> PERMITTED", status == "PERMITTED")
+
+    # -- EXPLICIT_ALLOWLIST --------------------------------------------------
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(permitted=["authenticated_object_access_testing"], policy_mode="EXPLICIT_ALLOWLIST")),
+        "authenticated_object_access_testing")
+    check("STEP2-4. EXPLICIT_ALLOWLIST: explicitly permitted technique -> PERMITTED",
+          status == "PERMITTED")
+
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(permitted=["authenticated_object_access_testing"], policy_mode="EXPLICIT_ALLOWLIST")),
+        "unlisted_low_impact_get")
+    check("STEP2-5. EXPLICIT_ALLOWLIST: unlisted technique -> NOT_ESTABLISHED",
+          status == "NOT_ESTABLISHED")
+
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(prohibited=["denial_of_service"], policy_mode="EXPLICIT_ALLOWLIST")),
+        "denial_of_service")
+    check("STEP2-6. EXPLICIT_ALLOWLIST: prohibited technique -> PROHIBITED",
+          status == "PROHIBITED")
+
+    # -- UNRESOLVED -----------------------------------------------------------
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(policy_mode="UNRESOLVED")), "unlisted_low_impact_get")
+    check("STEP2-7. UNRESOLVED: unlisted technique -> NOT_ESTABLISHED",
+          status == "NOT_ESTABLISHED")
+
+    # An explicit permitted_testing entry is real, specific evidence,
+    # independent of policy_mode (step 2 of the algorithm runs before mode
+    # is even consulted) -- UNRESOLVED describes the ABSENCE of a general
+    # grant, never a downgrade of an actual explicit allowlist entry that IS
+    # present. The conservatism this proves is: UNRESOLVED mode itself never
+    # manufactures permission -- it is the entry, not the mode, doing the work.
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(permitted=["authenticated_object_access_testing"], policy_mode="UNRESOLVED")),
+        "authenticated_object_access_testing")
+    check("STEP2-8. UNRESOLVED: explicitly permitted technique -> PERMITTED "
+          "(from the explicit entry itself, never from UNRESOLVED mode)",
+          status == "PERMITTED")
+    status_no_entry, _ = resolve_technique_permission(
+        _ctx(_rules(policy_mode="UNRESOLVED")), "authenticated_object_access_testing")
+    check("STEP2-8b. UNRESOLVED with NO matching entry for the same technique -> "
+          "NOT_ESTABLISHED (proves STEP2-8's PERMITTED came from the entry, not the mode)",
+          status_no_entry == "NOT_ESTABLISHED")
+
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(prohibited=["denial_of_service"], policy_mode="UNRESOLVED")),
+        "denial_of_service")
+    check("STEP2-9. UNRESOLVED: prohibited technique -> PROHIBITED",
+          status == "PROHIBITED")
+
+    # -- Unknown / missing policy mode: fail closed --------------------------
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(policy_mode="SOMETHING_NOBODY_ANTICIPATED")), "unlisted_low_impact_get")
+    check("STEP2-10. Unknown policy_mode value -> NOT_ESTABLISHED (never guessed as "
+          "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS)", status == "NOT_ESTABLISHED")
+
+    status, _ = resolve_technique_permission(
+        _ctx(_rules()),  # no authorization_model key at all
+        "unlisted_low_impact_get")
+    check("STEP2-11. Missing authorization_model entirely -> NOT_ESTABLISHED "
+          "(backward-compatible default)", status == "NOT_ESTABLISHED")
+
+    status, _ = resolve_technique_permission(
+        _ctx({"permitted_testing": [], "prohibited_testing": [],
+              "authorization_model": {"policy_mode": None}}),
+        "unlisted_low_impact_get")
+    check("STEP2-11b. authorization_model present but policy_mode is None -> "
+          "NOT_ESTABLISHED", status == "NOT_ESTABLISHED")
+
+    status, _ = resolve_technique_permission(
+        _ctx(_rules(policy_mode="GENERAL_AUTHORIZATION_WITH_EXCEPTIONS", evidence="")),
+        "unlisted_low_impact_get")
+    check("STEP2-11c. GENERAL_AUTHORIZATION_WITH_EXCEPTIONS with EMPTY evidence -> "
+          "NOT_ESTABLISHED (an unsupported mode value is never trusted at face value)",
+          status == "NOT_ESTABLISHED")
+
+    # -- Non-substitution: Safe Harbor / eligibility / scope cannot establish
+    # permission, even when present in the same program_context ------------
+    ctx_with_safe_harbor = _ctx(
+        _rules(policy_mode="UNRESOLVED"),
+        authorization={
+            "authorized": True,
+            "authorization_source": "Program states: 'we will not pursue legal action "
+                                     "against good-faith security researchers' (Safe Harbor)",
+            "researcher_identity": "", "special_requirements": [], "verified_by_user": True,
+        },
+    )
+    status, _ = resolve_technique_permission(ctx_with_safe_harbor, "unresolved_technique")
+    check("STEP2-12. Safe Harbor text present in program_context.authorization -> "
+          "still NOT_ESTABLISHED for an unresolved technique (Safe Harbor cannot "
+          "establish permission)", status == "NOT_ESTABLISHED")
+
+    ctx_with_eligibility = _ctx(_rules(policy_mode="UNRESOLVED"))
+    ctx_with_eligibility["eligibility"] = {
+        "eligible_vulnerabilities": ["unresolved_technique"], "ineligible_vulnerabilities": [],
+        "duplicate_policy": "", "severity_requirements": "",
+    }
+    status, _ = resolve_technique_permission(ctx_with_eligibility, "unresolved_technique")
+    check("STEP2-13. Category listed as bounty-eligible in program_context.eligibility "
+          "-> still NOT_ESTABLISHED for an unresolved technique (finding eligibility "
+          "cannot establish permission)", status == "NOT_ESTABLISHED")
+
+    ctx_with_scope_allow = _ctx(_rules(policy_mode="UNRESOLVED"))
+    ctx_with_scope_allow["scope"] = {
+        "in_scope_assets": ["api.integration.test"], "out_of_scope_assets": [],
+        "asset_types": [], "wildcard_rules": [],
+    }
+    status, _ = resolve_technique_permission(ctx_with_scope_allow, "unresolved_technique")
+    check("STEP2-14. An ALLOW-shaped scope present in program_context.scope -> still "
+          "NOT_ESTABLISHED for an unresolved technique (scope cannot establish "
+          "technique permission)", status == "NOT_ESTABLISHED")
+
+    # -- Invariant #16 preserved: absence of prohibition ALONE never yields
+    # PERMITTED, under every policy mode ------------------------------------
+    for mode in ("EXPLICIT_ALLOWLIST", "UNRESOLVED"):
+        status, _ = resolve_technique_permission(
+            _ctx(_rules(policy_mode=mode)), "never_mentioned_anywhere")
+        check(f"STEP2-15. invariant #16: absence of prohibition alone -> NOT_ESTABLISHED, "
+              f"never PERMITTED, under policy_mode={mode}", status == "NOT_ESTABLISHED")
+    status, _ = resolve_technique_permission(_ctx(_rules()), "never_mentioned_anywhere")
+    check("STEP2-15b. invariant #16: absence of prohibition alone -> NOT_ESTABLISHED "
+          "with no authorization_model at all either", status == "NOT_ESTABLISHED")
+
+    # The ONE case PERMITTED is reachable without an explicit list entry is
+    # GENERAL_AUTHORIZATION_WITH_EXCEPTIONS with real evidence -- and it is
+    # the ESTABLISHED POLICY MODE producing it, not the absence of
+    # prohibition. Proven by flipping only the mode/evidence and holding the
+    # category and its (non-)prohibition status fixed: removing the
+    # established general-authorization mode flips the SAME technique from
+    # PERMITTED back to NOT_ESTABLISHED, with nothing else different.
+    same_category = "unlisted_low_impact_get"
+    status_general, _ = resolve_technique_permission(
+        _ctx(_rules(policy_mode="GENERAL_AUTHORIZATION_WITH_EXCEPTIONS", evidence=GENERAL_EVIDENCE)),
+        same_category)
+    status_unresolved, _ = resolve_technique_permission(
+        _ctx(_rules(policy_mode="UNRESOLVED")), same_category)
+    status_no_model, _ = resolve_technique_permission(
+        _ctx(_rules()), same_category)
+    check("STEP2-16. invariant #16 proof: the SAME never-prohibited, never-permitted "
+          "category resolves PERMITTED only when policy_mode is genuinely "
+          "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS (with evidence)",
+          status_general == "PERMITTED")
+    check("STEP2-16b. ...and resolves NOT_ESTABLISHED for the identical category the "
+          "instant that established mode is removed (UNRESOLVED) -- permission came "
+          "from the established mode, never from the mere absence of prohibition",
+          status_unresolved == "NOT_ESTABLISHED")
+    check("STEP2-16c. ...and NOT_ESTABLISHED again with no authorization_model at all "
+          "-- three states of the SAME input (mode removed entirely / UNRESOLVED / "
+          "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS+evidence) prove permission tracks the "
+          "policy mode exactly, not the category's mere absence from prohibited_testing",
+          status_no_model == "NOT_ESTABLISHED")
+
+    # -- Sanity cross-check: the same NOT_ESTABLISHED-via-silence outcome
+    # plan_tests() produces (Scenario C's own fixture) is reproduced here by
+    # calling the standalone resolver directly, confirming both entry
+    # points agree. (Historical note: at the time this Step 2 section was
+    # first written, plan_tests() had its own separate, unwired membership
+    # check and this proved the two were independent; H1 Step 3 below wires
+    # plan_tests() to call resolve_technique_permission() directly, so as of
+    # Step 3 this is no longer "two independent implementations agreeing,"
+    # it's the same one function checked from two call sites -- STEP3-2
+    # below re-verifies the same outcome through the now-wired plan_tests().)
+    program_context_no_permission, _ = parse_program_rules(NO_PERMISSION_RAW_PROGRAM)
+    resolver_direct_status, _ = resolve_technique_permission(program_context_no_permission, PERMISSION_KEY)
+    check("STEP2-17. resolve_technique_permission() called directly on the NO_PERMISSION "
+          "fixture resolves NOT_ESTABLISHED, matching Scenario C's outcome",
+          resolver_direct_status == "NOT_ESTABLISHED")
+
+    # =========================================================================
+    # H1 STEP 3 -- wire resolve_technique_permission() into plan_tests(), and
+    # prove it end-to-end through the existing, UNMODIFIED Phase 7/Phase 8
+    # gate functions. plan_tests() itself was edited (see its docstring);
+    # gate_candidate_to_planned, preflight_block_reason, and every Safe
+    # Harbor/Scope Guard/Skill-12-16 reference function were not touched.
+    # =========================================================================
+    print("\n-- STEP 3. plan_tests() wired to resolve_technique_permission() --")
+
+    # -- Legacy compatibility: reproduce Scenarios A/C/D's exact BEFORE
+    # outcomes directly through the now-wired plan_tests(), as literal
+    # assertions (not just narrative record).
+    legacy_program_context, _ = parse_program_rules(BASE_RAW_PROGRAM)
+    legacy_permitted = plan_tests(legacy_program_context, {TARGET_ASSET: "ALLOW"},
+                                   [{**spec_a, "test_id": "step3-legacy-permitted"}])
+    check("STEP3-1. Legacy explicit permitted_testing entry (no authorization_model "
+          "at all) -> PERMITTED, rule_reference unchanged -- identical to the "
+          "pre-Step-3 Scenario A snapshot",
+          legacy_permitted[0]["rule_permission_status"] == "PERMITTED"
+          and legacy_permitted[0]["rule_reference"] == PERMISSION_KEY)
+
+    no_permission_program_context, _ = parse_program_rules(NO_PERMISSION_RAW_PROGRAM)
+    legacy_not_established = plan_tests(no_permission_program_context, {TARGET_ASSET: "ALLOW"},
+                                         [{**spec_a, "test_id": "step3-legacy-not-established"}])
+    check("STEP3-2. Legacy unaddressed technique, no general-authorization mode "
+          "established -> NOT_ESTABLISHED, rule_reference '' -- identical to the "
+          "pre-Step-3 Scenario C snapshot",
+          legacy_not_established[0]["rule_permission_status"] == "NOT_ESTABLISHED"
+          and legacy_not_established[0]["rule_reference"] == "")
+
+    prohibited_program_context, _ = parse_program_rules(
+        {**BASE_RAW_PROGRAM, "prohibited_testing": [PERMISSION_KEY]})
+    legacy_prohibited = plan_tests(prohibited_program_context, {TARGET_ASSET: "ALLOW"},
+                                    [{**spec_a, "test_id": "step3-legacy-prohibited"}])
+    check("STEP3-3. Legacy explicit prohibited_testing entry -> PROHIBITED, "
+          "rule_reference unchanged",
+          legacy_prohibited[0]["rule_permission_status"] == "PROHIBITED"
+          and legacy_prohibited[0]["rule_reference"] == PERMISSION_KEY)
+
+    deny_candidates = plan_tests(legacy_program_context, {DENIED_ASSET: "DENY"},
+                                  [{**spec_a, "test_id": "step3-legacy-deny", "asset": DENIED_ASSET}])
+    check("STEP3-4. Scope behavior unchanged -- identical to the pre-Step-3 Scenario D "
+          "snapshot: a DENY-scoped asset is excluded entirely, never even reaching "
+          "the resolver",
+          deny_candidates == [])
+
+    # -- Step 4: fictional GENERAL_AUTHORIZATION_WITH_EXCEPTIONS integration
+    # scenario -- the fictional policy from the Step 1 audit's central
+    # question, proving Planner itself (not just the standalone resolver)
+    # now honors an established general-authorization mode.
+    FICTIONAL_GENERAL_EVIDENCE = (
+        "Good-faith security research is authorized. Researchers must "
+        "follow the rules below. Do not perform denial-of-service, social "
+        "engineering, brute force, access other users' data, or "
+        "destructive testing."
+    )
+    general_auth_rules = {
+        "permitted_testing": [],
+        "prohibited_testing": ["denial_of_service", "social_engineering", "brute_force",
+                                "cross_account_data_access", "destructive_testing"],
+        "rate_limits": "", "automation_rules": "", "account_rules": "",
+        "data_handling_rules": "", "testing_hours": "", "special_conditions": [],
+        "authorization_model": {
+            "policy_mode": "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS",
+            "general_authorization_evidence": FICTIONAL_GENERAL_EVIDENCE,
+            "mode_provenance": "Program's own opening sentence: 'Good-faith security "
+                                "research is authorized.'",
+        },
+    }
+    general_auth_program_context = {
+        "platform": {"type": "mock/integration_test", "program_name": "Fictional General-Auth Program",
+                     "program_url": "", "source": "step3_fictional_fixture"},
+        "authorization": {"authorized": True, "authorization_source": "fictional fixture",
+                           "researcher_identity": "integration-test-researcher",
+                           "special_requirements": [], "verified_by_user": True},
+        "scope": {"in_scope_assets": [TARGET_ASSET], "out_of_scope_assets": [],
+                  "asset_types": [], "wildcard_rules": []},
+        "rules": general_auth_rules,
+        "eligibility": {"eligible_vulnerabilities": [], "ineligible_vulnerabilities": [],
+                        "duplicate_policy": "", "severity_requirements": ""},
+        "environment": {"test_accounts": [], "test_organizations": [], "test_resources": []},
+        "metadata": {"parsed_at": "", "rules_last_verified": "", "notes": []},
+    }
+    # Single low-impact GET: not prohibited, not on any allowlist, not
+    # Safe-Harbor-dependent, not eligibility-dependent, not scope-dependent
+    # for its PERMISSION -- only scope-dependent for whether it may be
+    # planned at all (asset is ALLOW, checked separately below).
+    low_impact_get_spec = {
+        "test_id": "step3-general-auth-get", "asset": TARGET_ASSET, "component": "resources",
+        "vulnerability_class": "BOLA", "http_method": "GET",
+        "permission_key": "single_low_impact_get",
+        "target_template": RESOURCE_TARGET_TEMPLATE, "risk_level": "low",
+        "required_accounts": [], "required_test_data": [],
+        "objective": "fictional low-impact GET under a general-authorization policy",
+    }
+
+    general_auth_candidates = plan_tests(general_auth_program_context, {TARGET_ASSET: "ALLOW"},
+                                          [low_impact_get_spec])
+    check("STEP3-5. GENERAL-AUTHORIZATION INTEGRATION: an unlisted, non-prohibited "
+          "technique resolves PERMITTED through the actual, now-wired plan_tests() "
+          "-- not just the standalone resolver",
+          general_auth_candidates[0]["rule_permission_status"] == "PERMITTED")
+
+    general_auth_planned = gate_candidate_to_planned(
+        general_auth_candidates[0], environment_ok=True,
+        stopping_condition="stop after one response")
+    check("STEP3-6. ...and that PERMITTED candidate reaches PLANNED through the "
+          "UNMODIFIED Phase 7 gate (gate_candidate_to_planned)",
+          general_auth_planned["execution_status"] == "PLANNED")
+
+    general_auth_block_reason = preflight_block_reason({
+        "scope_verdict": general_auth_candidates[0]["scope_status"],
+        "rule_permission_status": general_auth_planned["rule_permission_status"],
+        "execution_status": general_auth_planned["execution_status"],
+        "human_checkpoint": {"required": False, "satisfied": False},
+    })
+    check("STEP3-7. ...and clears the UNMODIFIED Phase 8 preflight gate "
+          "(preflight_block_reason returns None -- dispatch-eligible on THIS one "
+          "gate only; not a claim that a live dispatch is actually authorized -- "
+          "Safe Harbor, cadence, and human approval remain separate, untouched, "
+          "and still required)",
+          general_auth_block_reason is None)
+
+    # Flip ONLY policy_mode to UNRESOLVED, holding the identical technique,
+    # the identical absence of a prohibition, and the identical absence of
+    # an explicit allowlist entry fixed. This is the proof that Planner is
+    # consuming the canonical resolver's MODE-driven decision, never a
+    # re-derived "not prohibited = permitted" shortcut of its own.
+    unresolved_rules = dict(general_auth_rules)
+    unresolved_rules["authorization_model"] = {
+        "policy_mode": "UNRESOLVED", "general_authorization_evidence": "", "mode_provenance": "",
+    }
+    unresolved_program_context = dict(general_auth_program_context, rules=unresolved_rules)
+    unresolved_candidates = plan_tests(
+        unresolved_program_context, {TARGET_ASSET: "ALLOW"},
+        [{**low_impact_get_spec, "test_id": "step3-unresolved-get"}])
+    check("STEP3-8. UNRESOLVED FAIL-CLOSED INTEGRATION: the IDENTICAL technique, with "
+          "ONLY policy_mode changed to UNRESOLVED, resolves NOT_ESTABLISHED through "
+          "plan_tests() -- proving Planner consumes the resolver's mode-driven "
+          "decision, not a re-derived shortcut of its own",
+          unresolved_candidates[0]["rule_permission_status"] == "NOT_ESTABLISHED")
+    unresolved_blocked = gate_candidate_to_planned(
+        unresolved_candidates[0], environment_ok=True,
+        stopping_condition="stop after one response")
+    check("STEP3-9. ...and that NOT_ESTABLISHED candidate is BLOCKED_RULES through "
+          "the unmodified Phase 7 gate, never PLANNED",
+          unresolved_blocked["execution_status"] == "BLOCKED_RULES")
+
+    # -- Step 5: prohibition precedence, using the SAME established
+    # general-authorization fixture -- explicitly prohibiting the technique.
+    prohibited_general_auth_rules = dict(general_auth_rules)
+    prohibited_general_auth_rules["prohibited_testing"] = (
+        list(general_auth_rules["prohibited_testing"]) + ["single_low_impact_get"])
+    prohibited_general_auth_context = dict(general_auth_program_context,
+                                            rules=prohibited_general_auth_rules)
+    prohibited_general_auth_candidates = plan_tests(
+        prohibited_general_auth_context, {TARGET_ASSET: "ALLOW"},
+        [{**low_impact_get_spec, "test_id": "step3-general-auth-prohibited"}])
+    check("STEP3-10. PROHIBITION PRECEDENCE INTEGRATION: explicitly prohibiting the "
+          "same technique under the SAME established general-authorization mode "
+          "still resolves PROHIBITED -- general authorization never overrides an "
+          "explicit prohibition",
+          prohibited_general_auth_candidates[0]["rule_permission_status"] == "PROHIBITED")
+    prohibited_general_auth_gated = gate_candidate_to_planned(
+        prohibited_general_auth_candidates[0], environment_ok=True,
+        stopping_condition="stop after one response")
+    check("STEP3-11. ...and that PROHIBITED candidate reaches SKIPPED_RULE through "
+          "the unmodified Phase 7 gate, never PLANNED",
+          prohibited_general_auth_gated["execution_status"] == "SKIPPED_RULE")
+
+    # -- Non-substitution, re-proven through the actual wired plan_tests()
+    # path (not just the standalone resolver): Safe Harbor / eligibility
+    # text present alongside an otherwise-UNRESOLVED policy still yield
+    # NOT_ESTABLISHED.
+    safe_harbor_rich_context = dict(general_auth_program_context, rules=unresolved_rules)
+    safe_harbor_rich_context["authorization"] = dict(
+        general_auth_program_context["authorization"],
+        authorization_source="Program states a broad Safe Harbor: 'we will not pursue "
+                              "legal action against good-faith security researchers.'",
+    )
+    safe_harbor_rich_candidates = plan_tests(
+        safe_harbor_rich_context, {TARGET_ASSET: "ALLOW"},
+        [{**low_impact_get_spec, "test_id": "step3-safe-harbor-noise"}])
+    check("STEP3-12. SAFE HARBOR NON-SUBSTITUTION (integration level): Safe Harbor "
+          "text present in the real program_context passed through the actual "
+          "wired plan_tests() -> still NOT_ESTABLISHED for an unresolved technique",
+          safe_harbor_rich_candidates[0]["rule_permission_status"] == "NOT_ESTABLISHED")
+
+    eligibility_rich_context = dict(general_auth_program_context, rules=unresolved_rules)
+    eligibility_rich_context["eligibility"] = {
+        "eligible_vulnerabilities": ["single_low_impact_get"], "ineligible_vulnerabilities": [],
+        "duplicate_policy": "", "severity_requirements": "",
+    }
+    eligibility_rich_candidates = plan_tests(
+        eligibility_rich_context, {TARGET_ASSET: "ALLOW"},
+        [{**low_impact_get_spec, "test_id": "step3-eligibility-noise"}])
+    check("STEP3-13. ELIGIBILITY NON-SUBSTITUTION (integration level): a category "
+          "listed as bounty-eligible, passed through the actual wired plan_tests() "
+          "-> still NOT_ESTABLISHED for an unresolved technique",
+          eligibility_rich_candidates[0]["rule_permission_status"] == "NOT_ESTABLISHED")
+
+    # =========================================================================
+    # H1 STEP 4 -- classify_policy_mode(): program policy TEXT -> policy_mode.
+    # Every fixture below is fictional. classify_policy_mode() and
+    # parse_program_rules() are the only functions touched this step;
+    # resolve_technique_permission() and plan_tests() are exercised
+    # read-only, unmodified, for the one E2E check at the end.
+    # =========================================================================
+    print("\n-- STEP 4. classify_policy_mode: program-text -> policy_mode classification --")
+
+    def _mode(authorization_narrative: str) -> dict:
+        return classify_policy_mode({"authorization_narrative": authorization_narrative})
+
+    # -- A-J: the exact required fixture set -----------------------------
+    A_text = ("We authorize good-faith security research on assets listed as in scope, "
+              "subject to the restrictions below. Do not perform denial-of-service, "
+              "social engineering, brute force, destructive testing, or access data "
+              "belonging to other users.")
+    m = _mode(A_text)
+    check("STEP4-A. Clear general authorization + explicit prohibitions -> "
+          "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS", m["policy_mode"] == "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS")
+    check("STEP4-A2. ...evidence is the authorization sentence specifically, not the "
+          "prohibition sentence",
+          m["general_authorization_evidence"].startswith("We authorize good-faith security research"))
+
+    B_text = ("You may perform only the following tests: authenticated object access "
+              "checks and passive endpoint discovery. All other testing techniques are "
+              "not authorized.")
+    m = _mode(B_text)
+    check("STEP4-B. Clear explicit allowlist -> EXPLICIT_ALLOWLIST", m["policy_mode"] == "EXPLICIT_ALLOWLIST")
+
+    C_text = "We will not pursue legal action against researchers who comply with this policy."
+    m = _mode(C_text)
+    check("STEP4-C. Safe Harbor only -> UNRESOLVED", m["policy_mode"] == "UNRESOLVED")
+
+    D_text = ("Open redirects are eligible for a bounty. Authorization bypass "
+              "vulnerabilities qualify for rewards.")
+    m = _mode(D_text)
+    check("STEP4-D. Vulnerability eligibility only -> UNRESOLVED", m["policy_mode"] == "UNRESOLVED")
+
+    E_text = "Do not perform denial-of-service, brute force, or social engineering."
+    m = _mode(E_text)
+    check("STEP4-E. Prohibition list only -> UNRESOLVED", m["policy_mode"] == "UNRESOLVED")
+
+    F_text = "We welcome vulnerability reports. Please responsibly disclose security issues."
+    m = _mode(F_text)
+    check("STEP4-F. Generic 'we welcome reports' -> UNRESOLVED", m["policy_mode"] == "UNRESOLVED")
+
+    G_text = ("We authorize good-faith security testing of in-scope assets. Additionally, "
+              "research conducted according to this policy is considered authorized under "
+              "applicable law, and we will not pursue legal action against compliant "
+              "researchers.")
+    m = _mode(G_text)
+    check("STEP4-G. General authorization + Safe Harbor -> GENERAL_AUTHORIZATION_WITH_EXCEPTIONS",
+          m["policy_mode"] == "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS")
+    check("STEP4-G2. ...proof the AUTHORIZATION sentence caused classification, not the "
+          "Safe Harbor sentence: evidence contains no Safe-Harbor phrasing at all",
+          "legal action" not in m["general_authorization_evidence"]
+          and "applicable law" not in m["general_authorization_evidence"]
+          and m["general_authorization_evidence"].startswith("We authorize good-faith security testing"))
+
+    H_text = ("Testing is limited to the techniques listed below: authenticated object "
+              "access checks only. Researchers who comply with this policy will not face "
+              "legal action.")
+    m = _mode(H_text)
+    check("STEP4-H. Explicit allowlist + Safe Harbor -> EXPLICIT_ALLOWLIST",
+          m["policy_mode"] == "EXPLICIT_ALLOWLIST")
+
+    I_text = ("We generally support security research, but specific authorization for "
+              "each individual test must be requested separately in advance, and not "
+              "all requests will be approved.")
+    m = _mode(I_text)
+    check("STEP4-I. Ambiguous mixed language -> UNRESOLVED", m["policy_mode"] == "UNRESOLVED")
+
+    J_text = "Testing is limited to the enumerated actions described in this document."
+    m = _mode(J_text)
+    check("STEP4-J. Explicit statement testing is limited to enumerated actions -> "
+          "EXPLICIT_ALLOWLIST (paraphrase of B, different wording -- proves semantic "
+          "pattern matching, not exact-string matching)",
+          m["policy_mode"] == "EXPLICIT_ALLOWLIST")
+
+    # -- Adversarial over-classification guards ---------------------------
+    m = _mode("Authorized vulnerability reports receive public recognition.")
+    check("STEP4-ADV1. 'Authorized vulnerability reports' must not be read as "
+          "'authorized vulnerability testing' -> UNRESOLVED", m["policy_mode"] == "UNRESOLVED")
+
+    m = _mode("Eligible security research may receive a monetary reward.")
+    check("STEP4-ADV2. 'Eligible security research' must not automatically mean testing "
+          "techniques are generally permitted -> UNRESOLVED", m["policy_mode"] == "UNRESOLVED")
+
+    m = _mode("We offer Safe Harbor for good-faith research conducted under this policy.")
+    check("STEP4-ADV3. 'Safe Harbor for good-faith research' must not automatically "
+          "establish broad testing permission -> UNRESOLVED", m["policy_mode"] == "UNRESOLVED")
+
+    m = _mode("Do not perform brute force attacks against login forms.")
+    check("STEP4-ADV4. 'Do not perform X' must not imply 'everything except X is "
+          "permitted' -> UNRESOLVED, never PERMITTED-implying", m["policy_mode"] == "UNRESOLVED")
+
+    m = _mode("Rewards are available for confirmed cross-site scripting findings.")
+    check("STEP4-ADV5. 'Rewards available for Y' must not imply 'testing Y is "
+          "permitted' -> UNRESOLVED", m["policy_mode"] == "UNRESOLVED")
+
+    # -- Policy-mode provenance ---------------------------------------------
+    m = _mode(A_text)
+    check("STEP4-PROV1. GENERAL_AUTHORIZATION_WITH_EXCEPTIONS carries non-empty "
+          "general_authorization_evidence and mode_provenance -- not just a bare label",
+          bool(m["general_authorization_evidence"].strip()) and bool(m["mode_provenance"].strip()))
+    m = _mode(C_text)
+    check("STEP4-PROV2. UNRESOLVED still carries a non-empty mode_provenance explaining "
+          "why (never a silent/unexplained default)", bool(m["mode_provenance"].strip()))
+    m = _mode(B_text)
+    check("STEP4-PROV3. EXPLICIT_ALLOWLIST carries a non-empty mode_provenance citing the "
+          "specific allowlist sentence", bool(m["mode_provenance"].strip()) and "only the following" in m["mode_provenance"])
+
+    # -- classify_policy_mode never reads permitted_testing/prohibited_testing
+    # at all -- structural proof via compiled bytecode co_names (actual
+    # identifiers the code references), not raw source text (which would
+    # also match this function's own docstring prose explaining the
+    # separation -- a false positive, not a real conflation). Mirrors the
+    # AST/bytecode-based absence-proof pattern Skills 13-16 and routing-
+    # consistency tests already use elsewhere in this project.
+    _classify_names = classify_policy_mode.__code__.co_names
+    _classify_consts = [c for c in classify_policy_mode.__code__.co_consts if isinstance(c, str)]
+    check("STEP4-SEP1. classify_policy_mode's compiled bytecode never references "
+          "the identifiers permitted_testing/prohibited_testing, and never contains "
+          "either as a string constant used for dict-key access -- structurally "
+          "cannot conflate classification with resolution",
+          "permitted_testing" not in _classify_names and "prohibited_testing" not in _classify_names
+          and "permitted_testing" not in _classify_consts and "prohibited_testing" not in _classify_consts)
+
+    # -- Missing/empty authorization_narrative -> UNRESOLVED, fail-closed --
+    m = classify_policy_mode({})
+    check("STEP4-MISSING1. No authorization_narrative key at all -> UNRESOLVED",
+          m["policy_mode"] == "UNRESOLVED")
+    m = classify_policy_mode({"authorization_narrative": ""})
+    check("STEP4-MISSING2. Empty authorization_narrative string -> UNRESOLVED",
+          m["policy_mode"] == "UNRESOLVED")
+
+    # =========================================================================
+    # Local, fictional, end-to-end authorization test (Section 13): policy
+    # TEXT -> Program Rules Parser -> policy_mode -> resolve_technique_
+    # permission (unchanged) -> plan_tests (unchanged) -> Phase 7 gate
+    # (unchanged). Zero network.
+    # =========================================================================
+    print("\n-- STEP 4. Local fictional end-to-end authorization test --")
+
+    e2e_general_raw = {
+        "program_name": "Fictional E2E General-Auth Program",
+        "in_scope_assets": [TARGET_ASSET], "out_of_scope_assets": [],
+        "permitted_testing": [], "prohibited_testing": ["denial_of_service"],
+        "automation_rules": "", "rate_limit": "", "account_rules": "", "data_handling_rules": "",
+        "authorization_claim": True, "test_accounts": [], "test_resources": [],
+        "authorization_narrative": A_text,
+    }
+    e2e_program_context, _ = parse_program_rules(e2e_general_raw)
+    check("STEP4-E2E1. Parser classifies the fictional general-authorization text as "
+          "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS",
+          e2e_program_context["rules"]["authorization_model"]["policy_mode"]
+          == "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS")
+
+    e2e_spec = {**low_impact_get_spec, "test_id": "step4-e2e-general", "asset": TARGET_ASSET}
+    e2e_candidates = plan_tests(e2e_program_context, {TARGET_ASSET: "ALLOW"}, [e2e_spec])
+    check("STEP4-E2E2. resolve_technique_permission() (via plan_tests(), unmodified) "
+          "resolves the unlisted, non-prohibited technique PERMITTED",
+          e2e_candidates[0]["rule_permission_status"] == "PERMITTED")
+    e2e_planned = gate_candidate_to_planned(e2e_candidates[0], environment_ok=True,
+                                             stopping_condition="stop after one response")
+    check("STEP4-E2E3. Phase 7 gate (unmodified) reaches PLANNED",
+          e2e_planned["execution_status"] == "PLANNED")
+
+    # Modify ONLY the policy text -- remove the affirmative general-
+    # authorization sentence, leaving only the prohibition.
+    e2e_prohibitions_only_raw = dict(e2e_general_raw, authorization_narrative=E_text)
+    e2e_prohibitions_only_context, _ = parse_program_rules(e2e_prohibitions_only_raw)
+    check("STEP4-E2E4. With ONLY the authorization sentence removed (prohibitions-only "
+          "text remains), the parser now classifies UNRESOLVED",
+          e2e_prohibitions_only_context["rules"]["authorization_model"]["policy_mode"]
+          == "UNRESOLVED")
+    e2e_prohibitions_only_candidates = plan_tests(
+        e2e_prohibitions_only_context, {TARGET_ASSET: "ALLOW"},
+        [{**e2e_spec, "test_id": "step4-e2e-unresolved"}])
+    check("STEP4-E2E5. ...and the SAME technique now resolves NOT_ESTABLISHED",
+          e2e_prohibitions_only_candidates[0]["rule_permission_status"] == "NOT_ESTABLISHED")
+    e2e_prohibitions_only_blocked = gate_candidate_to_planned(
+        e2e_prohibitions_only_candidates[0], environment_ok=True,
+        stopping_condition="stop after one response")
+    check("STEP4-E2E6. ...and Phase 7 (unmodified) reaches BLOCKED_RULES, never PLANNED",
+          e2e_prohibitions_only_blocked["execution_status"] == "BLOCKED_RULES")
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

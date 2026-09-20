@@ -59,6 +59,11 @@ skill should need to know the original platform once this exists.
     "wildcard_rules": []
   },
   "rules": {
+    "authorization_model": {
+      "policy_mode": "UNRESOLVED",
+      "general_authorization_evidence": "",
+      "mode_provenance": ""
+    },
     "permitted_testing": [],
     "prohibited_testing": [],
     "rate_limits": "",
@@ -94,6 +99,133 @@ both lists is neither permitted nor prohibited — it is *unaddressed*, and
 belongs in `metadata.notes` as such, never folded into `permitted_testing`
 by inference. See safety-invariants.md invariant #16: absence of a
 prohibition is not permission.
+
+## Authorization concepts — structurally separate, never substitutable
+
+**(Rules + Scope Semantics Hardening.)** Nine distinct concepts govern
+whether a proposed test may run. Each is tracked independently; none may
+stand in for another, and no single one is sufficient on its own:
+
+| Concept | Where it lives | Answers |
+|---|---|---|
+| `PROGRAM_RESEARCH_AUTHORIZATION` | `authorization.authorized`/`verified_by_user` | Is security research against this program authorized at all? |
+| `TECHNIQUE_PERMISSION` | `rules.authorization_model` + `rules.permitted_testing` (resolved via `resolve_technique_permission`, below) | Is *this specific category* of testing permitted? |
+| `TECHNIQUE_PROHIBITION` | `rules.prohibited_testing` | Is this specific category explicitly forbidden? |
+| `FINDING_ELIGIBILITY` | `eligibility.eligible_vulnerabilities`/`ineligible_vulnerabilities` | Is a finding of this class eligible for a bounty/reward if found? |
+| `SAFE_HARBOR` | `authorization.authorization_source` (Safe Harbor text) | Is the researcher protected from legal action for good-faith research? |
+| `ASSET_SCOPE` | `scope.*` (resolved via `resolve_scope`, below) | Is this specific asset a valid target at all? |
+| `ACCOUNT_IDENTITY_RESTRICTIONS` | `rules.account_rules` | What identity/account constraints apply (own-accounts-only, etc.)? |
+| `RATE_CADENCE_RESTRICTIONS` | `rules.rate_limits` (+ `rate-limit-cadence-governor`) | How fast/often may requests be sent? |
+| `DATA_PII_RESTRICTIONS` | `rules.data_handling_rules` | What must happen if PII is encountered? |
+| `THIRD_PARTY_RESTRICTIONS` | `rules.special_conditions` (+ Safe Harbor condition 4/third-party diligence) | Is this asset actually first-party, and is third-party infrastructure excluded? |
+
+A `YES` on any one of these is never a `YES` on another. Concretely, all
+four of these hold simultaneously and are not contradictions:
+
+- A finding can be `FINDING_ELIGIBILITY`-eligible while the technique used
+  to test for it is `TECHNIQUE_PROHIBITION`-prohibited or simply
+  `TECHNIQUE_PERMISSION`-unestablished.
+- `SAFE_HARBOR` can exist (the program broadly protects good-faith
+  research) while a specific technique remains `TECHNIQUE_PROHIBITION`-prohibited.
+- An asset can be `ASSET_SCOPE`-ALLOW while a particular action against it
+  is `TECHNIQUE_PROHIBITION`-prohibited.
+- A program can grant `PROGRAM_RESEARCH_AUTHORIZATION` broadly while
+  explicitly carving out `TECHNIQUE_PROHIBITION`-prohibited techniques.
+
+No worker may read one of these ten fields and answer for a different one
+— `ineligible-finding-filter` never affects `rule_permission_status`,
+`safe-harbor-authorization-verifier` never treats its own Safe Harbor
+condition as satisfying condition 2 (technique permission) by itself, and
+`attack-surface-planner` never infers `PERMITTED` from `eligibility` list
+membership. See `resolve_technique_permission` immediately below for the
+one canonical function that may ever set `rule_permission_status`.
+
+## Technique permission resolution — policy modes and the canonical algorithm
+
+`rules.authorization_model.policy_mode` is one of exactly three values,
+determined by Program Rules Parser from the program's actual language —
+**never from the platform (HackerOne/Bugcrowd/etc.) or from the program's
+brand/name, only from what the text itself establishes**:
+
+- **`GENERAL_AUTHORIZATION_WITH_EXCEPTIONS`** — the program's own text
+  affirmatively authorizes security testing/research broadly (an
+  open-world grant — e.g. "we authorize good-faith security testing of
+  in-scope assets") and then separately enumerates specific
+  prohibitions/exceptions. Requires `general_authorization_evidence` to
+  hold the actual quoted/paraphrased sentence establishing the open-world
+  grant — never set this mode on the strength of general Safe Harbor
+  legal-non-prosecution language alone (Safe Harbor answers `SAFE_HARBOR`,
+  not `TECHNIQUE_PERMISSION` — see above); the evidence must be a
+  testing-authorization statement, not merely a won't-sue statement.
+- **`EXPLICIT_ALLOWLIST`** — the program's text states or clearly implies
+  that only enumerated techniques/actions are authorized ("only the
+  following testing techniques are permitted: ...", "authorized testing is
+  limited to: ..."). Everything not on that list is unestablished (or
+  prohibited, if a separate prohibition names it), never permitted by
+  virtue of not being prohibited.
+- **`UNRESOLVED`** — the text does not clearly establish either an
+  open-world grant or an allowlist (e.g. the program merely "welcomes
+  reports" without ever authorizing testing activity itself, or the
+  authorization language is genuinely ambiguous/self-contradictory). This
+  is the required default when the parser cannot confidently determine
+  which of the other two applies — **never guess between the two others
+  when the text doesn't clearly support one.**
+
+`mode_provenance` records *why* the parser chose this mode (which sentence,
+and why it was read as open-world vs. allowlist vs. neither) — an
+unsupported mode value with empty `mode_provenance` is itself a defect a
+downstream reader should treat as `UNRESOLVED`, never trust at face value.
+
+**`resolve_technique_permission(program_context, category)` is the one
+canonical function that may ever produce a `rule_permission_status` value**
+(`tests/test_api_authorization_integration.py`). No worker, including
+`attack-surface-planner`, may compute this status by any other logic, and
+Master Orchestrator may never override its output by prose reasoning
+("this seems like it should be fine given the Safe Harbor language").
+Algorithm, checked in this exact order:
+
+1. If `category` matches an entry in `rules.prohibited_testing` →
+   `PROHIBITED`. **This check runs first, unconditionally** — an explicit
+   prohibition wins even over an explicit `permitted_testing` entry naming
+   the same category (contradictory source data fails closed toward the
+   more conservative reading, never the more permissive one).
+2. Else if `category` matches an entry in `rules.permitted_testing` →
+   `PERMITTED` (an explicit, specific allowlist entry — this holds
+   regardless of `policy_mode`).
+3. Else, consult `policy_mode`:
+   - `GENERAL_AUTHORIZATION_WITH_EXCEPTIONS` **with a non-empty
+     `general_authorization_evidence`**: `PERMITTED`, citing that evidence —
+     the open-world grant, having already cleared the prohibition check in
+     step 1, extends to this category. This is the **one deliberate,
+     narrow, evidence-gated exception** to "silence is never permission":
+     the evidence for permission here is not silence, it is the affirmative
+     open-world sentence itself. **The evidence requirement is load-bearing,
+     not incidental:** if `general_authorization_evidence` is missing,
+     empty, or not a non-blank string, the mode is treated as malformed and
+     falls through to the fail-closed `NOT_ESTABLISHED` default below —
+     `policy_mode` being the literal string
+     `GENERAL_AUTHORIZATION_WITH_EXCEPTIONS` never by itself grants
+     `PERMITTED`; only the mode *together with* its required evidence does.
+     This holds unless an earlier step (an explicit prohibition, or an
+     explicit `permitted_testing` entry for this same category) already
+     resolved the category first.
+   - `EXPLICIT_ALLOWLIST`: `NOT_ESTABLISHED` (the category was not on the
+     enumerated list, and this policy mode's whole premise is that nothing
+     outside the list is authorized).
+   - `UNRESOLVED`, or `policy_mode` absent/malformed/unrecognized:
+     `NOT_ESTABLISHED` — the original, fully backward-compatible behavior
+     for a `ProgramContext` that never populates `authorization_model` at
+     all.
+
+**This function never reads `eligibility.eligible_vulnerabilities`/
+`ineligible_vulnerabilities` at all** — bounty/reward eligibility cannot
+influence technique permission by construction, not merely by convention
+(`tests/test_api_authorization_integration.py` proves this structurally, the same
+AST-based absence-proof pattern Skills 13–16 already use for their own
+prohibited fields). A vulnerability class named in `eligibility` and never
+mentioned in `rules.permitted_testing`/`prohibited_testing` still resolves
+exactly as step 3 says for the current `policy_mode` — eligibility-list
+membership is not itself evidence of anything for this function.
 
 ## JobState
 

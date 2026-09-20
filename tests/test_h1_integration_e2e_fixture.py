@@ -38,7 +38,7 @@ import sys
 sys.path.insert(0, os.path.dirname(__file__))
 
 from test_api_authorization_integration import (  # noqa: E402
-    parse_program_rules, scope_guard_classify,
+    parse_program_rules, scope_guard_classify, resolve_technique_permission,
 )
 from test_endpoint_discovery import (  # noqa: E402
     run_observe as endpoint_discovery_observe,
@@ -181,15 +181,26 @@ def plan_tests_with_evidence(program_context: dict, scope_verdicts: dict,
                               role_mapper_result: dict,
                               workflow_mapper_result: dict) -> list[dict]:
     permitted = set(program_context["rules"]["permitted_testing"])
-    prohibited = set(program_context["rules"]["prohibited_testing"])
     candidates: list[dict] = []
 
     def _status_for(key: str) -> tuple[str, str]:
-        if key in permitted:
-            return "PERMITTED", key
-        if key in prohibited:
-            return "PROHIBITED", key
-        return "NOT_ESTABLISHED", ""
+        # H1 Step 7: delegates entirely to resolve_technique_permission() --
+        # this fixture no longer runs its own independent permitted_testing/
+        # prohibited_testing membership check (that was the duplicate the
+        # Step 5 audit found). Mapping of the resolver's (status, rationale)
+        # to this fixture's rule_reference convention is byte-identical to
+        # plan_tests()'s own mapping in test_api_authorization_integration.py.
+        rule_status, rationale = resolve_technique_permission(program_context, key)
+        if rule_status == "NOT_ESTABLISHED":
+            return rule_status, ""
+        if rule_status == "PERMITTED" and key not in permitted:
+            # PERMITTED via an established general-authorization policy mode,
+            # not an explicit permitted_testing entry -- no bare "key" to
+            # cite, so the resolver's own rationale is the reference.
+            return rule_status, rationale
+        # PROHIBITED, or PERMITTED via an explicit permitted_testing entry --
+        # byte-identical to this fixture's pre-Step-7 behavior.
+        return rule_status, key
 
     def _base(test_id, asset, component, vuln_class, http_method="", rationale="", evidence_refs=None):
         verdict = scope_verdicts.get(asset, "UNCERTAIN")
@@ -669,6 +680,73 @@ def run() -> int:
     check("assertion 15: no candidate silently dropped -- every one of the 5 final "
           "candidates appears in exactly one group's gaps or completed count",
           sum(g["total"] for g in coverage["observations"]) == len(final_planned_tests))
+
+    # === H1 Step 7: prove the canonical resolver is genuinely wired into
+    # this fixture's own adapter (plan_tests_with_evidence -> _status_for),
+    # not just independently correct in resolve_technique_permission()'s own
+    # STEP2-* suite. Each case below drives the SAME evidence-derived BOLA
+    # candidate through a different program_context, through the real E2E
+    # adapter end to end. ===
+    def _context_with(permitted=None, prohibited=None, policy_mode="UNRESOLVED", evidence=""):
+        return {
+            **program_context,
+            "rules": {
+                **program_context["rules"],
+                "permitted_testing": list(permitted or []),
+                "prohibited_testing": list(prohibited or []),
+                "authorization_model": {
+                    "policy_mode": policy_mode,
+                    "general_authorization_evidence": evidence,
+                    "mode_provenance": "H1 Step 7 E2E coverage",
+                },
+            },
+        }
+
+    def _bola_status(ctx):
+        cands = plan_tests_with_evidence(ctx, scope_verdicts, parameter_result, role_result, workflow_result)
+        bola = [c for c in cands if c["vulnerability_class"] == "BOLA"]
+        return bola
+
+    print("\n-- assertion 16: general-authorization + evidence guard, through the E2E adapter --")
+    general_auth_bola = _bola_status(_context_with(
+        policy_mode="GENERAL_AUTHORIZATION_WITH_EXCEPTIONS",
+        evidence="We authorize good-faith security testing of in-scope assets."))
+    check("assertion 16a: GENERAL_AUTHORIZATION_WITH_EXCEPTIONS + valid evidence, BOLA not "
+          "on any explicit list -> PERMITTED through the E2E adapter",
+          len(general_auth_bola) > 0
+          and all(c["rule_permission_status"] == "PERMITTED" for c in general_auth_bola))
+
+    general_auth_no_evidence_bola = _bola_status(_context_with(
+        policy_mode="GENERAL_AUTHORIZATION_WITH_EXCEPTIONS", evidence=""))
+    check("assertion 16b: GENERAL_AUTHORIZATION_WITH_EXCEPTIONS with EMPTY evidence and no "
+          "explicit permission -> NOT_ESTABLISHED, fail-closed, through the E2E adapter "
+          "(the Step-6-documented evidence guard, honored end to end)",
+          len(general_auth_no_evidence_bola) > 0
+          and all(c["rule_permission_status"] == "NOT_ESTABLISHED" for c in general_auth_no_evidence_bola))
+
+    print("\n-- assertion 17: UNRESOLVED + explicit permission, through the E2E adapter --")
+    unresolved_explicit_bola = _bola_status(_context_with(permitted=["BOLA"], policy_mode="UNRESOLVED"))
+    check("assertion 17a: UNRESOLVED + explicit permitted_testing entry for BOLA -> "
+          "PERMITTED (the entry resolves it, never the policy mode)",
+          len(unresolved_explicit_bola) > 0
+          and all(c["rule_permission_status"] == "PERMITTED" for c in unresolved_explicit_bola))
+
+    unresolved_no_entry_bola = _bola_status(_context_with(policy_mode="UNRESOLVED"))
+    check("assertion 17b: UNRESOLVED with the explicit entry removed -> NOT_ESTABLISHED "
+          "(proves 17a's PERMITTED came from the entry, not the mode -- no ambiguity "
+          "reappears in the E2E adapter)",
+          len(unresolved_no_entry_bola) > 0
+          and all(c["rule_permission_status"] == "NOT_ESTABLISHED" for c in unresolved_no_entry_bola))
+
+    print("\n-- assertion 18: explicit prohibition wins over general authorization --")
+    prohibited_over_general_bola = _bola_status(_context_with(
+        prohibited=["BOLA"], policy_mode="GENERAL_AUTHORIZATION_WITH_EXCEPTIONS",
+        evidence="We authorize good-faith security testing of in-scope assets."))
+    check("assertion 18: GENERAL_AUTHORIZATION_WITH_EXCEPTIONS + valid evidence + explicit "
+          "prohibition for BOLA -> PROHIBITED (general authorization never overrides an "
+          "explicit prohibition), through the E2E adapter",
+          len(prohibited_over_general_bola) > 0
+          and all(c["rule_permission_status"] == "PROHIBITED" for c in prohibited_over_general_bola))
 
     print(f"\n{total - failures}/{total} passed")
     return 0 if failures == 0 else 1

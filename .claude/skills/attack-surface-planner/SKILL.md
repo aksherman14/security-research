@@ -297,18 +297,51 @@ specific request you're proposing actually requires that method.
 **You identify candidates from attack surface and technology alone — you do
 not authorize them.** That gate belongs to Master Orchestrator alone
 (invariant #16). For every candidate, tag `rule_permission_status` by
-checking `program_context.rules` for this specific vulnerability
-class/component:
+applying `resolve_technique_permission(program_context, category)` exactly
+as `contracts.md`'s "Technique permission resolution" section defines it
+(`tests/test_api_authorization_integration.py`) — **this is the only function that
+may ever produce this value; do not compute it by your own simpler
+membership check, and do not shortcut it even when the answer looks
+obvious.** In order:
 
-- `PERMITTED` — an explicit, affirmative entry in `permitted_testing`
-  covers it. Set `rule_reference` to that entry.
-- `PROHIBITED` — an explicit entry in `prohibited_testing` covers it. Set
-  `rule_reference` to that entry.
-- `NOT_ESTABLISHED` — the rules simply don't address this category either
-  way. **Do not infer `PERMITTED` from its absence from
-  `prohibited_testing`** — that inference is exactly what invariant #16
-  forbids. Leave `rule_reference` empty and say so plainly (e.g. "no rule
-  addresses GraphQL introspection testing").
+- `PROHIBITED` — an explicit entry in `prohibited_testing` covers it,
+  checked first regardless of anything else. Set `rule_reference` to that
+  entry.
+- `PERMITTED` — either an explicit, affirmative entry in `permitted_testing`
+  covers it (set `rule_reference` to that entry), or
+  `rules.authorization_model.policy_mode ==
+  "GENERAL_AUTHORIZATION_WITH_EXCEPTIONS"` and this category isn't
+  prohibited (set `rule_reference` to
+  `rules.authorization_model.general_authorization_evidence`, and say so
+  explicitly — e.g. "general open-world testing authorization, no specific
+  exception applies to this category").
+- `NOT_ESTABLISHED` — everything else, reached only after both `PROHIBITED`
+  and `PERMITTED` above have already failed to match: `policy_mode` is
+  `EXPLICIT_ALLOWLIST` and this category isn't on the list, `policy_mode`
+  is `UNRESOLVED` **with no matching explicit `permitted_testing` entry for
+  this category either** (an explicit entry already resolved the category
+  to `PERMITTED` in the step above, regardless of `policy_mode` — read
+  `UNRESOLVED` here as "no open-world grant was established," never as "this
+  policy mode itself forces `NOT_ESTABLISHED` even over an explicit
+  permission"), or `authorization_model` is absent entirely (the original,
+  fully backward-compatible default). **Do not infer `PERMITTED` from this
+  category's absence from `prohibited_testing` alone** — that inference is
+  exactly what invariant #16 forbids and exactly what `policy_mode` exists
+  to gate. Leave `rule_reference` empty and say so plainly (e.g. "no rule
+  addresses GraphQL introspection testing; policy mode is UNRESOLVED and no
+  explicit permitted_testing entry names this category").
+
+**`eligibility.eligible_vulnerabilities`/`ineligible_vulnerabilities` must
+never be read when computing `rule_permission_status`, in either
+direction.** A vulnerability class the program lists as bounty-eligible is
+never itself evidence of `PERMITTED` — cite it in `rationale` only as
+corroborating context for *why a candidate in this category is worth
+identifying at all* (as you already do for Skill 14–16 evidence above),
+never as the basis for the `rule_permission_status` tag itself. If you
+find yourself about to write "eligible for bounty, so likely permitted,"
+stop — that conflates `FINDING_ELIGIBILITY` with `TECHNIQUE_PERMISSION`,
+two structurally separate concepts (`contracts.md`, "Authorization
+concepts — structurally separate, never substitutable").
 
 Include every candidate you identify regardless of `rule_permission_status`
 — don't silently exclude `PROHIBITED` or `NOT_ESTABLISHED` ones. Master
