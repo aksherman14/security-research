@@ -1,14 +1,28 @@
+![Vulnerability Research Orchestrator](.github/assets/banner.webp)
+
 # Vulnerability Research Orchestrator
 
-A platform-agnostic, subagent-based Claude Code skill set for authorized
-vulnerability research and bug bounty engagements — HackerOne, Bugcrowd,
-Intigriti, YesWeHack, private VDPs, internal assessments, or a user-owned
-app/lab/staging environment.
+![Claude Code](https://img.shields.io/badge/Claude%20Code-skills-101418) ![Python](https://img.shields.io/badge/tests-pytest-101418?logo=pytest&logoColor=white) ![Use](https://img.shields.io/badge/use-authorized%20testing%20only-c2410c)
 
-**Master Orchestrator is the only controller.** It's the sole skill you
-should use to start or drive an engagement end-to-end. Every other skill
-here is a worker: it does exactly one phase's job, returns a structured
-result, and never sequences the engagement itself.
+A platform-agnostic, subagent-based Claude Code skill set for **authorized** vulnerability research and bug bounty work: HackerOne, Bugcrowd, Intigriti, YesWeHack, private disclosure programs, internal assessments, or your own app, lab or staging environment.
+
+```mermaid
+flowchart TD
+    M[Master Orchestrator] --> R[Program Rules Parser]
+    R --> G{{Scope Guard}}
+    G -->|deny or uncertain| X[Stop]
+    G -->|allow| D[Discovery and planning]
+    D --> H{{Human checkpoint}}
+    H -->|approved| T[Test workers]
+    T --> F[Finding filter] --> C[Coverage report]
+```
+
+**Master Orchestrator is the only controller.** Use it to start or drive an engagement end to end. Every other skill is a worker: it does one phase's job, returns a structured result, and never sequences the engagement itself.
+
+> [!IMPORTANT]
+> Use this only on systems you own or have written permission to test.
+
+**Contents:** [Install](#install) · [Architecture](#architecture) · [Safety design](#safety-design) · [Extending](#extending-with-new-test-type-workers) · [Repo layout](#repo-layout)
 
 ## Install
 
