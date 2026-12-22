@@ -22,7 +22,21 @@ flowchart TD
 > [!IMPORTANT]
 > Use this only on systems you own or have written permission to test.
 
-**Contents:** [Install](#install) · [Architecture](#architecture) · [Safety design](#safety-design) · [Extending](#extending-with-new-test-type-workers) · [Repo layout](#repo-layout)
+**Contents:** [The AI agents](#the-ai-agents) · [Install](#install) · [Architecture](#architecture) · [Safety design](#safety-design) · [Extending](#extending-with-new-test-type-workers) · [Repo layout](#repo-layout)
+
+## The AI agents
+
+One orchestrator and 18 specialist workers. Each worker runs as an isolated subagent with its own instructions and a structured result.
+
+| Stage | Agents | Job |
+|---|---|---|
+| Control | [Master Orchestrator](.claude/skills/master-orchestrator/SKILL.md) | Runs the engagement and owns its state |
+| Rules and scope | [Program Rules Parser](.claude/skills/program-rules-parser/SKILL.md), [Scope Guard](.claude/skills/scope-guard/SKILL.md) | Turn a program's rules into data, then allow or deny each asset |
+| Discovery | [Technology Profiler](.claude/skills/technology-profiler/SKILL.md), [Endpoint Discovery](.claude/skills/endpoint-discovery/SKILL.md), [JavaScript Analyzer](.claude/skills/javascript-analyzer/SKILL.md), [GraphQL Discovery](.claude/skills/graphql-discovery/SKILL.md), [Parameter Mapper](.claude/skills/parameter-mapper/SKILL.md), [Role Mapper](.claude/skills/role-permission-mapper/SKILL.md), [Workflow Mapper](.claude/skills/workflow-mapper/SKILL.md) | Inventory what exists, without judging it |
+| Planning | [Attack-Surface Planner](.claude/skills/attack-surface-planner/SKILL.md), [Test Environment Builder](.claude/skills/test-environment-builder/SKILL.md), [Ownership Resolver](.claude/skills/ownership-provenance-resolver/SKILL.md) | Build the test plan and a controlled environment |
+| Safety gates | [Safe Harbor Verifier](.claude/skills/safe-harbor-authorization-verifier/SKILL.md), [Rate-Limit Governor](.claude/skills/rate-limit-cadence-governor/SKILL.md) | Check every live request before it is sent |
+| Testing | [API Authorization](.claude/skills/api-authorization-testing/SKILL.md), [OAuth and Authentication](.claude/skills/oauth-authentication-testing/SKILL.md) | Test access boundaries (the OAuth worker makes no network requests yet) |
+| Reporting | [Finding Filter](.claude/skills/ineligible-finding-filter/SKILL.md), [Coverage Tracker](.claude/skills/coverage-tracker/SKILL.md) | Classify findings and show what wasn't tested |
 
 ## Install
 
