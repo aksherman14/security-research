@@ -2,7 +2,7 @@
 
 # Vulnerability Research Orchestrator
 
-![Claude Code](https://img.shields.io/badge/Claude%20Code-skills-101418) ![Python](https://img.shields.io/badge/tests-pytest-101418?logo=pytest&logoColor=white) ![Use](https://img.shields.io/badge/use-authorized%20testing%20only-c2410c)
+![Claude Code](https://img.shields.io/badge/Claude%20Code-skills-101418) [![tests](https://github.com/aksherman14/security-research/actions/workflows/tests.yml/badge.svg)](https://github.com/aksherman14/security-research/actions/workflows/tests.yml) ![Use](https://img.shields.io/badge/use-authorized%20testing%20only-c2410c)
 
 A platform-agnostic, subagent-based Claude Code skill set for **authorized** vulnerability research and bug bounty work: HackerOne, Bugcrowd, Intigriti, YesWeHack, private disclosure programs, internal assessments, or your own app, lab or staging environment.
 
