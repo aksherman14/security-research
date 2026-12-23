@@ -6,6 +6,17 @@
 
 A platform-agnostic, subagent-based Claude Code skill set for **authorized** vulnerability research and bug bounty work: HackerOne, Bugcrowd, Intigriti, YesWeHack, private disclosure programs, internal assessments, or your own app, lab or staging environment.
 
+## At a glance
+
+| | |
+|---|---|
+| **The problem** | Security testing done carelessly can break rules or reach systems nobody approved. |
+| **What this does** | Reads a program's rules, plans the allowed tests, runs them in order and reports what wasn't covered. |
+| **The team** | 1 orchestrator and 18 specialist workers |
+| **What keeps it safe** | Scope and safety checks run before every live request, and any of them can stop it. |
+| **Who decides** | A person approves every intrusive step. |
+| **Proof** | 1,180 automated tests |
+
 ![One orchestrator and 18 workers in five stages](.github/assets/agents.webp)
 
 **Master Orchestrator is the only controller.** Use it to start or drive an engagement end to end. Every other skill is a worker: it does one phase's job, returns a structured result, and never sequences the engagement itself.
